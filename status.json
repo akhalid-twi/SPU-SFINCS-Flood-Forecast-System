@@ -1,0 +1,674 @@
+{
+"updated": "2027-01-02T17:15:07.674402",
+"stage": "/twi/work/projects/ccfr_research/akhalid/spu-sfincs/forecasts",
+"queue": [],
+"cycles": [
+{
+"t0": "2027-01-02T06",
+"row": {
+"t0": "2027-01-02T06Z",
+"prepared_utc": "2027-01-02 11:20",
+"warm_from": "2027-01-02T00Z",
+"stofs_cycle": "2027-01-02T06Z",
+"hrrr_cycle": "2027-01-02T06Z",
+"gfs_cycle": "2027-01-02T06Z",
+"nwrfc_AUBW1_issued": "2027-01-01T23:30:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "10.19",
+"auburn_kent_gain_m3s": "4.48",
+"stofs_residual_m": "-0.071",
+"an_job": "190832",
+"fc_job": "190833",
+"pp_job": "190834",
+"backfill": "False",
+"collected": "2027-01-02 11:50",
+"fc_on": "",
+"stofs_correction_m": "0.321"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:03:56",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 33
+},
+{
+"step": "River flows",
+"seconds": 22
+},
+{
+"step": "HRRR",
+"seconds": 67
+},
+{
+"step": "GFS",
+"seconds": 71
+},
+{
+"step": "Submit",
+"seconds": 43
+}
+],
+"job": "190831"
+},
+"an": {
+"job": "190832",
+"state": "COMPLETED",
+"elapsed": "00:04:47",
+"start": "2027-01-02T05:24:17",
+"end": "2027-01-02T05:29:04",
+"node": "rr02",
+"cpus": "16"
+},
+"fc": {
+"job": "190833",
+"state": "COMPLETED",
+"elapsed": "00:17:55",
+"start": "2027-01-02T05:29:04",
+"end": "2027-01-02T05:46:59",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190834",
+"state": "COMPLETED",
+"elapsed": "00:03:49",
+"start": "2027-01-02T05:46:59",
+"end": "2027-01-02T05:50:48",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2027-01-02T00",
+"row": {
+"t0": "2027-01-02T00Z",
+"prepared_utc": "2027-01-02 05:20",
+"warm_from": "2027-01-01T18Z",
+"stofs_cycle": "2027-01-02T00Z",
+"hrrr_cycle": "2027-01-02T00Z",
+"gfs_cycle": "2027-01-02T00Z",
+"nwrfc_AUBW1_issued": "2027-01-01T23:30:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "5.87",
+"auburn_kent_gain_m3s": "4.87",
+"stofs_residual_m": "-0.138",
+"an_job": "190814",
+"fc_job": "190815",
+"pp_job": "190816",
+"backfill": "False",
+"collected": "2027-01-02 06:00",
+"fc_on": "",
+"stofs_correction_m": "0.348"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:03:16",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 28
+},
+{
+"step": "River flows",
+"seconds": 18
+},
+{
+"step": "HRRR",
+"seconds": 53
+},
+{
+"step": "GFS",
+"seconds": 63
+},
+{
+"step": "Submit",
+"seconds": 34
+}
+],
+"job": "190813"
+},
+"an": {
+"job": "190814",
+"state": "COMPLETED",
+"elapsed": "00:06:05",
+"start": "2027-01-01T23:23:37",
+"end": "2027-01-01T23:29:42",
+"node": "rr02",
+"cpus": "16"
+},
+"fc": {
+"job": "190815",
+"state": "COMPLETED",
+"elapsed": "00:22:34",
+"start": "2027-01-01T23:29:42",
+"end": "2027-01-01T23:52:16",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190816",
+"state": "COMPLETED",
+"elapsed": "00:04:21",
+"start": "2027-01-01T23:52:16",
+"end": "2027-01-01T23:56:37",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2027-01-01T18",
+"row": {
+"t0": "2027-01-01T18Z",
+"prepared_utc": "2027-01-01 23:20",
+"warm_from": "2027-01-01T12Z",
+"stofs_cycle": "2027-01-01T18Z",
+"hrrr_cycle": "2027-01-01T18Z",
+"gfs_cycle": "2027-01-01T18Z",
+"nwrfc_AUBW1_issued": "2027-01-01T16:16:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "5.87",
+"auburn_kent_gain_m3s": "5.5",
+"stofs_residual_m": "-0.026",
+"an_job": "190810",
+"fc_job": "190811",
+"pp_job": "190812",
+"backfill": "False",
+"collected": "2027-01-01 23:50",
+"fc_on": "",
+"stofs_correction_m": "0.328"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:02:57",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 24
+},
+{
+"step": "River flows",
+"seconds": 21
+},
+{
+"step": "HRRR",
+"seconds": 44
+},
+{
+"step": "GFS",
+"seconds": 59
+},
+{
+"step": "Submit",
+"seconds": 29
+}
+],
+"job": "190809"
+},
+"an": {
+"job": "190810",
+"state": "COMPLETED",
+"elapsed": "00:03:02",
+"start": "2027-01-01T17:23:16",
+"end": "2027-01-01T17:26:18",
+"node": "rr03",
+"cpus": "16"
+},
+"fc": {
+"job": "190811",
+"state": "COMPLETED",
+"elapsed": "00:18:32",
+"start": "2027-01-01T17:26:18",
+"end": "2027-01-01T17:44:50",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190812",
+"state": "COMPLETED",
+"elapsed": "00:04:44",
+"start": "2027-01-01T17:44:50",
+"end": "2027-01-01T17:49:34",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2027-01-01T12",
+"row": {
+"t0": "2027-01-01T12Z",
+"prepared_utc": "2027-01-01 17:20",
+"warm_from": "2027-01-01T06Z",
+"stofs_cycle": "2027-01-01T12Z",
+"hrrr_cycle": "2027-01-01T12Z",
+"gfs_cycle": "2027-01-01T12Z",
+"nwrfc_AUBW1_issued": "2027-01-01T16:16:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "5.87",
+"auburn_kent_gain_m3s": "5.76",
+"stofs_residual_m": "-0.098",
+"an_job": "190806",
+"fc_job": "190807",
+"pp_job": "190808",
+"backfill": "False",
+"collected": "2027-01-01 17:50",
+"fc_on": "",
+"stofs_correction_m": "0.325"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:03:00",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 23
+},
+{
+"step": "River flows",
+"seconds": 17
+},
+{
+"step": "HRRR",
+"seconds": 47
+},
+{
+"step": "GFS",
+"seconds": 59
+},
+{
+"step": "Submit",
+"seconds": 34
+}
+],
+"job": "190805"
+},
+"an": {
+"job": "190806",
+"state": "COMPLETED",
+"elapsed": "00:03:00",
+"start": "2027-01-01T11:23:22",
+"end": "2027-01-01T11:26:22",
+"node": "rr03",
+"cpus": "16"
+},
+"fc": {
+"job": "190807",
+"state": "COMPLETED",
+"elapsed": "00:18:14",
+"start": "2027-01-01T11:26:22",
+"end": "2027-01-01T11:44:36",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190808",
+"state": "COMPLETED",
+"elapsed": "00:04:29",
+"start": "2027-01-01T11:44:36",
+"end": "2027-01-01T11:49:05",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2027-01-01T06",
+"row": {
+"t0": "2027-01-01T06Z",
+"prepared_utc": "2027-01-01 11:20",
+"warm_from": "2027-01-01T00Z",
+"stofs_cycle": "2027-01-01T06Z",
+"hrrr_cycle": "2027-01-01T06Z",
+"gfs_cycle": "2027-01-01T06Z",
+"nwrfc_AUBW1_issued": "2026-12-31T21:12:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "8.14",
+"auburn_kent_gain_m3s": "5.78",
+"stofs_residual_m": "-0.021",
+"an_job": "190797",
+"fc_job": "190798",
+"pp_job": "190799",
+"backfill": "False",
+"collected": "2027-01-01 12:20",
+"fc_on": "",
+"stofs_correction_m": "0.301"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:03:18",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 25
+},
+{
+"step": "River flows",
+"seconds": 23
+},
+{
+"step": "HRRR",
+"seconds": 49
+},
+{
+"step": "GFS",
+"seconds": 66
+},
+{
+"step": "Submit",
+"seconds": 35
+}
+],
+"job": "190796"
+},
+"an": {
+"job": "190797",
+"state": "COMPLETED",
+"elapsed": "00:05:03",
+"start": "2027-01-01T05:57:08",
+"end": "2027-01-01T06:02:11",
+"node": "rr02",
+"cpus": "16"
+},
+"fc": {
+"job": "190798",
+"state": "COMPLETED",
+"elapsed": "00:17:30",
+"start": "2027-01-01T06:02:11",
+"end": "2027-01-01T06:19:41",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190799",
+"state": "COMPLETED",
+"elapsed": "00:04:29",
+"start": "2027-01-01T06:19:41",
+"end": "2027-01-01T06:24:10",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2027-01-01T00",
+"row": {
+"t0": "2027-01-01T00Z",
+"prepared_utc": "2027-01-01 05:20",
+"warm_from": "2026-12-31T18Z",
+"stofs_cycle": "2027-01-01T00Z",
+"hrrr_cycle": "2027-01-01T00Z",
+"gfs_cycle": "2027-01-01T00Z",
+"nwrfc_AUBW1_issued": "2026-12-31T21:12:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "5.55",
+"auburn_kent_gain_m3s": "5.78",
+"stofs_residual_m": "-0.131",
+"an_job": "190688",
+"fc_job": "190689",
+"pp_job": "190690",
+"backfill": "False",
+"collected": "2027-01-01 05:50",
+"fc_on": "",
+"stofs_correction_m": "0.347"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:03:02",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 24
+},
+{
+"step": "River flows",
+"seconds": 15
+},
+{
+"step": "HRRR",
+"seconds": 48
+},
+{
+"step": "GFS",
+"seconds": 67
+},
+{
+"step": "Submit",
+"seconds": 28
+}
+],
+"job": "190687"
+},
+"an": {
+"job": "190688",
+"state": "COMPLETED",
+"elapsed": "00:03:01",
+"start": "2026-12-31T23:23:20",
+"end": "2026-12-31T23:26:21",
+"node": "rr03",
+"cpus": "16"
+},
+"fc": {
+"job": "190689",
+"state": "COMPLETED",
+"elapsed": "00:19:01",
+"start": "2026-12-31T23:26:21",
+"end": "2026-12-31T23:45:22",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190690",
+"state": "COMPLETED",
+"elapsed": "00:05:27",
+"start": "2026-12-31T23:45:22",
+"end": "2026-12-31T23:50:49",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2026-12-31T18",
+"row": {
+"t0": "2026-12-31T18Z",
+"prepared_utc": "2026-12-31 23:20",
+"warm_from": "2026-12-31T12Z",
+"stofs_cycle": "2026-12-31T18Z",
+"hrrr_cycle": "2026-12-31T18Z",
+"gfs_cycle": "2026-12-31T18Z",
+"nwrfc_AUBW1_issued": "2026-12-31T21:12:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "10.19",
+"auburn_kent_gain_m3s": "6.16",
+"stofs_residual_m": "-0.011",
+"an_job": "190683",
+"fc_job": "190684",
+"pp_job": "190685",
+"backfill": "False",
+"collected": "2027-01-01 00:30",
+"fc_on": "",
+"stofs_correction_m": "0.33"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:02:52",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 22
+},
+{
+"step": "River flows",
+"seconds": 15
+},
+{
+"step": "HRRR",
+"seconds": 43
+},
+{
+"step": "GFS",
+"seconds": 58
+},
+{
+"step": "Submit",
+"seconds": 34
+}
+],
+"job": "190682"
+},
+"an": {
+"job": "190683",
+"state": "COMPLETED",
+"elapsed": "00:46:01",
+"start": "2026-12-31T17:23:10",
+"end": "2026-12-31T18:09:11",
+"node": "rr03",
+"cpus": "16"
+},
+"fc": {
+"job": "190684",
+"state": "COMPLETED",
+"elapsed": "00:19:14",
+"start": "2026-12-31T18:09:11",
+"end": "2026-12-31T18:28:25",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190685",
+"state": "COMPLETED",
+"elapsed": "00:05:58",
+"start": "2026-12-31T18:28:25",
+"end": "2026-12-31T18:34:23",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+},
+{
+"t0": "2026-12-31T12",
+"row": {
+"t0": "2026-12-31T12Z",
+"prepared_utc": "2026-12-31 17:20",
+"warm_from": "2026-12-31T06Z",
+"stofs_cycle": "2026-12-31T12Z",
+"hrrr_cycle": "2026-12-31T12Z",
+"gfs_cycle": "2026-12-31T12Z",
+"nwrfc_AUBW1_issued": "2026-12-31T16:22:00Z",
+"blackr_source": "KC 03G rain lookup",
+"blackr_max_m3s": "10.19",
+"auburn_kent_gain_m3s": "6.74",
+"stofs_residual_m": "-0.08",
+"an_job": "190569",
+"fc_job": "190570",
+"pp_job": "190571",
+"backfill": "False",
+"collected": "2026-12-31 18:10",
+"fc_on": "",
+"stofs_correction_m": "0.313"
+},
+"stages": {
+"prep": {
+"state": "COMPLETED",
+"elapsed": "0:02:50",
+"steps": [
+{
+"step": "HRRR analyses",
+"seconds": 24
+},
+{
+"step": "River flows",
+"seconds": 22
+},
+{
+"step": "HRRR",
+"seconds": 44
+},
+{
+"step": "GFS",
+"seconds": 59
+},
+{
+"step": "Submit",
+"seconds": 21
+}
+],
+"job": "190568"
+},
+"an": {
+"job": "190569",
+"state": "COMPLETED",
+"elapsed": "00:02:55",
+"start": "2026-12-31T11:23:10",
+"end": "2026-12-31T11:26:05",
+"node": "rr03",
+"cpus": "16"
+},
+"fc": {
+"job": "190570",
+"state": "COMPLETED",
+"elapsed": "00:22:38",
+"start": "2026-12-31T11:41:47",
+"end": "2026-12-31T12:04:25",
+"node": "rr02",
+"cpus": "2"
+},
+"pp": {
+"job": "190571",
+"state": "COMPLETED",
+"elapsed": "00:05:39",
+"start": "2026-12-31T12:04:38",
+"end": "2026-12-31T12:10:17",
+"node": "rr03",
+"cpus": "4"
+}
+},
+"has_products": true
+}
+],
+"config": {
+"hours": [
+0,
+6,
+12,
+18
+],
+"minor_m": 3.5,
+"major_m": 3.93,
+"hwc_m": 0.015,
+"street_ft": 11.6,
+"tz": "America/Los_Angeles",
+"aoi": {
+"name": "South Park pump station (640 S Riverside Dr)",
+"lat": 47.534631,
+"lon": -122.325495
+},
+"categories": {
+"Seattle_bay": {
+"lid": "EBSW1",
+"name": "Puget Sound at Seattle Tide Gage",
+"major": 3.784,
+"moderate": 3.662,
+"minor": 3.388
+}
+}
+}
+}
