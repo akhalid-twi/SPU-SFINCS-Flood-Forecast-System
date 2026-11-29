@@ -997,16 +997,30 @@ def compare_tab():
     st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
 
     # skill over recent cycles, every provider scored on its own cycles and leads
-    st.markdown("**Skill at Seattle over recent cycles**")
-    days = st.slider("Cycles issued in the last (days)", 2, 30, 7, key="cmp_days")
-    t_from = now - pd.Timedelta(days=days)
-    ob = live_obs("Seattle_bay", str(t_from.floor("1h")), str(now.floor("5min")))
+    st.markdown("**Skill at Seattle, accumulated over a range of cycles**")
+    # cycle range: every system's cycles issued from the From cycle up to 6 h after the To cycle (providers run at other hours)
+    t_all = sorted(set(ours) | {f"{pd.to_datetime(t, format='%Y%m%dT%H'):%Y-%m-%dT%H}" for k in pick for t in ext.get(k, [])})
+    if not t_all:
+        return
+    fmt = lambda t: f"{pd.Timestamp(t):%a %b %d, %H}z"
+    week = [t for t in t_all if pd.Timestamp(t) >= now - pd.Timedelta("7D")] or t_all
+    r1, r2 = st.columns(2)
+    with r1:
+        c_from = st.selectbox("From cycle", t_all, index=t_all.index(week[0]), format_func=fmt, key="cmp_from")
+    with r2:
+        c_to = st.selectbox("To cycle", t_all[::-1], index=0, format_func=fmt, key="cmp_to")
+    t_from, t_to = pd.Timestamp(c_from), pd.Timestamp(c_to) + pd.Timedelta("6h")
+    if t_from >= t_to:
+        st.warning("The From cycle is after the To cycle.")
+        return
+    in_range = lambda t: t_from <= t < t_to
+    ob = live_obs("Seattle_bay", str(t_from.floor("1h")), str(min(now, t_to + pd.Timedelta("5D")).floor("5min")))
     ob = ob.resample("15min").mean().dropna() if len(ob) else ob
     if ob.empty:
         st.info("No Seattle observations available right now.")
         return
-    jobs = [("ours", t) for t in ours if pd.Timestamp(t) >= t_from] + \
-           [(k, t) for k in pick for t in ext[k] if pd.to_datetime(t, format="%Y%m%dT%H") >= t_from]
+    jobs = [("ours", t) for t in ours if in_range(pd.Timestamp(t))] + \
+           [(k, t) for k in pick for t in ext[k] if in_range(pd.to_datetime(t, format="%Y%m%dT%H"))]
 
     def load(job):
         k, t = job
@@ -1058,7 +1072,7 @@ def compare_tab():
     tab = pd.DataFrame(rows).sort_values("MAE 0–24 h", na_position="last")
     st.dataframe(tab, hide_index=True, width="stretch")
     st.caption(f"Errors are model minus observed, in cm, at 15-min steps where the gauge has data, counted from each cycle's own issue time; "
-               f"cycles issued since {t_from:%b %d %H}z UTC. Lead windows with fewer than 20 matched values are left blank. "
+               f"accumulated over the cycles issued from {t_from:%b %d %H}z to {t_to - pd.Timedelta('1min'):%b %d %H}:59z UTC (Cycles column: how many per system). Lead windows with fewer than 20 matched values are left blank. "
                "Providers run at different hours, and our first hours start from a nowcast that follows the observed tide, so the "
                "shortest leads are not strictly like for like.")
     with st.expander("About these forecasts and their datums"):
