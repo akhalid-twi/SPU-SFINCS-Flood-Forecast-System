@@ -102,11 +102,27 @@ def _source() -> tuple[str | None, Path | None]:
 URL, DIR = _source()
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+VER = ""   # snapshot version (status.json "updated"); files are re-downloaded only when it changes
+
+
 def fetch(path: str, binary: bool = False):
-    """One snapshot file as text (or bytes); None if missing."""
+    """One snapshot file as text (or bytes); None if missing. status.json is checked once a minute, archived cycles
+    older than a day never change, everything else is cached until the publisher pushes a new snapshot."""
+    if path == "status.json":
+        ver = str(int(time.time() // 60))
+    else:
+        ver = VER
+        if path.startswith("archive/") and path != "archive/index.json":
+            t0 = pd.to_datetime(Path(path).stem, format="%Y%m%dT%H", errors="coerce")
+            if pd.notna(t0) and t0 < pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta("1D"):
+                ver = "fixed"
+    return _fetch(path, binary, ver)
+
+
+@st.cache_data(ttl=86400, max_entries=600, show_spinner=False)
+def _fetch(path: str, binary: bool, ver: str):
     if URL:
-        r = requests.get(f"{URL}/{path}", params={"t": int(time.time() // 30)}, timeout=30)   # query string defeats CDN caching
+        r = requests.get(f"{URL}/{path}", params={"v": ver}, timeout=30)   # query string defeats CDN caching
         if r.status_code != 200:
             return None
         return r.content if binary else r.text
@@ -132,7 +148,6 @@ def record_cycles(sets: dict, recent: list) -> list:
     return sorted(RECORD, reverse=True)
 
 
-@st.cache_data(ttl=600, show_spinner=False)
 def archive_cycle(set_: str, t0: str):
     return fetch_json(f"archive/{set_}/{t0}.json")
 
@@ -276,7 +291,7 @@ def met_section(ser: dict, t0):
     starts = [ts(frc.get(k, {}).get("wind_ms")).index.min() for k in ("nowcast", "forecast") if frc.get(k, {}).get("wind_ms")]
     a = min([x for x in starts if pd.notna(x)] + [pd.Timestamp(t0) - pd.Timedelta(days=3)])
     b = min(pd.Timestamp.utcnow().tz_localize(None), pd.Timestamp(t0) + pd.Timedelta(days=7))
-    obs = kbfi_obs(str(a), str(b))
+    obs = kbfi_obs(str(a.floor("1h")), str(b.floor("10min")))
     st.caption("What the model was driven by at Boeing Field (nowcast: HRRR analyses; forecast: HRRR to 48 h, then GFS), against what the "
                "Boeing Field weather station (NWS KBFI, about 2 km from the pump station) measured, fetched live. Station rain is reported as 3-hour totals.")
     cfg_ = dict(displaylogo=False)
@@ -514,6 +529,7 @@ def gauge_map(g, domain, skill, aoi):
 
 # ------------------------------------------------------------------ page
 status = fetch_json("status.json")
+VER = (status or {}).get("updated", "")
 if not status:
     st.title("SPU Flood Forecast System")
     st.warning(f"No snapshot found at {URL or DIR}. The cluster publishes one every 5 minutes; try again shortly.")
@@ -736,7 +752,7 @@ def analysis_tab():
             obs = live_obs(stn, str(first.floor("1h")), str(last.floor("5min")))
             obs = obs.resample("15min").mean().dropna() if len(obs) else obs
         else:
-            k = kbfi_obs(str(first), str(last))
+            k = kbfi_obs(str(first.floor("1h")), str(last.floor("10min")))
             col = {"rain_mmh": "rain3h_mm"}.get(var, var)
             obs = k[col].dropna() if len(k) and col in k else pd.Series(dtype=float)
             if var == "rain_mmh" and len(obs):
