@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +36,7 @@ C = dict(obs="#1d1d1f", an="#0072B2", fc="#D55E00", minor="#FF9900", major="#CC3
 NWS = {"action": "#FFD700", "minor": "#FF9900", "moderate": "#FF0000", "major": "#CC33FF", "streets flood (SPU log)": "#CC79A7"}
 MAP = getattr(go, "Scattermap", None) or go.Scattermapbox      # plotly >= 6 renamed the map traces
 MAPKEY = "map" if hasattr(go, "Scattermap") else "mapbox"
+XUTC = dict(title=dict(text="UTC", font=dict(size=11)), hoverformat="%a %b %d %H:%M UTC", gridcolor="#f2f2f7")   # model and obs times are UTC
 FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Inter, sans-serif"
 
 st.set_page_config(page_title="SPU Flood Forecast System", page_icon="🌊", layout="wide", initial_sidebar_state="collapsed")
@@ -102,34 +104,78 @@ def _source() -> tuple[str | None, Path | None]:
 URL, DIR = _source()
 
 
-VER = ""   # snapshot version (status.json "updated"); files are re-downloaded only when it changes
+VER = ""        # snapshot version (status.json "updated")
+MANIFEST = {}   # {path: content hash} from manifest.json: a file is re-downloaded only when its own hash changes
+
+
+class _Missing(Exception):
+    pass
+
+
+def _key(path: str) -> str:
+    """Cache key of a snapshot file: status.json once a minute (plus the session's Refresh now count), others their
+    manifest hash; without a manifest the snapshot version (archived cycles older than a day never change)."""
+    if path == "status.json":
+        return f"{int(time.time() // 60)}.{st.session_state.get('nonce', 0)}"
+    if path in MANIFEST:
+        return MANIFEST[path]
+    if path.startswith("archive/") and path != "archive/index.json":
+        t0 = pd.to_datetime(Path(path).stem, format="%Y%m%dT%H", errors="coerce")
+        if pd.notna(t0) and t0 < pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta("1D"):
+            return "fixed"
+    return VER
 
 
 def fetch(path: str, binary: bool = False):
-    """One snapshot file as text (or bytes); None if missing. status.json is checked once a minute, archived cycles
-    older than a day never change, everything else is cached until the publisher pushes a new snapshot."""
-    if path == "status.json":
-        ver = str(int(time.time() // 60))
-    else:
-        ver = VER
-        if path.startswith("archive/") and path != "archive/index.json":
-            t0 = pd.to_datetime(Path(path).stem, format="%Y%m%dT%H", errors="coerce")
-            if pd.notna(t0) and t0 < pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta("1D"):
-                ver = "fixed"
-    return _fetch(path, binary, ver)
+    """One snapshot file as text (or bytes); None if missing or unreachable (failures are not cached)."""
+    if MANIFEST and path not in MANIFEST and path not in ("status.json", "manifest.json"):
+        return None
+    try:
+        return _fetch(path, binary, _key(path))
+    except (requests.RequestException, OSError, _Missing):
+        return None
+
+
+def _get(path: str, binary: bool, ver: str):
+    """Plain read of one snapshot file; raises on any failure so that nothing is cached for it."""
+    if URL:
+        r = requests.get(f"{URL}/{path}", params={"v": ver}, timeout=30)   # query string defeats CDN caching
+        if r.status_code != 200:
+            raise _Missing(f"{path}: HTTP {r.status_code}")
+        return r.content if binary else r.text
+    f = DIR / path
+    if not f.exists():
+        raise _Missing(path)
+    return f.read_bytes() if binary else f.read_text(encoding="utf-8", errors="ignore")
 
 
 @st.cache_data(ttl=86400, max_entries=600, show_spinner=False)
 def _fetch(path: str, binary: bool, ver: str):
-    if URL:
-        r = requests.get(f"{URL}/{path}", params={"v": ver}, timeout=30)   # query string defeats CDN caching
-        if r.status_code != 200:
-            return None
-        return r.content if binary else r.text
-    f = DIR / path
-    if not f.exists():
+    return _get(path, binary, ver)
+
+
+@st.cache_data(ttl=86400, max_entries=10, show_spinner=False)
+def _fetch_big(path: str, ver: str):
+    return _get(path, False, ver)
+
+
+def fetch_report(path: str):
+    """A multi-MB report page, on its own small cache so it cannot crowd out the rest."""
+    if MANIFEST and path not in MANIFEST:
         return None
-    return f.read_bytes() if binary else f.read_text(encoding="utf-8", errors="ignore")
+    try:
+        return _fetch_big(path, _key(path))
+    except (requests.RequestException, OSError, _Missing):
+        return None
+
+
+def pmap(fn, items, workers: int = 12) -> list:
+    """fn over items in threads that carry this script run's context, so the cached fetches work in them."""
+    from concurrent.futures import ThreadPoolExecutor
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    ctx = get_script_run_ctx()
+    with ThreadPoolExecutor(workers, initializer=lambda: add_script_run_ctx(threading.current_thread(), ctx)) as ex:
+        return list(ex.map(fn, items))
 
 
 RECORD = {}   # t0 -> set it is shown from (filled by record_cycles)
@@ -170,13 +216,15 @@ LIVE_OBS = {"Seattle_bay": ("coops", "9447130"), "USGS_12113415": ("usgs", "1211
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def usgs_datum_ft(site: str) -> float:
-    """Gage datum [ft NAVD88] from the NWIS site record (0 for gauges that report NAVD88 elevations directly)."""
+    """Gage datum [ft NAVD88] from the NWIS site record; raises if it is not NAVD88 or blank (caller: no observations)."""
     t = requests.get("https://waterservices.usgs.gov/nwis/site/", params=dict(format="rdb", sites=site, siteOutput="expanded"), timeout=30).text
     rows = [ln.split("	") for ln in t.splitlines() if ln and not ln.startswith("#")]
     rec = dict(zip(rows[0], rows[2]))
     if rec.get("alt_datum_cd") != "NAVD88":
         raise ValueError(f"USGS {site} datum not NAVD88")
-    return float(rec.get("alt_va") or 0)
+    if not str(rec.get("alt_va", "")).strip():
+        raise ValueError(f"USGS {site} has no gage datum")
+    return float(rec["alt_va"])
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -277,7 +325,7 @@ def met_fig(frc, obs, key, title, ytitle, t0, obs_col=None, bars=False, obs_rate
     fig.update_layout(title=dict(text=title, font=dict(size=15), x=0, xanchor="left", y=0.98, yanchor="top"), height=280, barmode="overlay",
                       margin=dict(l=10, r=20, t=70, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
                       legend=dict(orientation="h", y=1.08, yanchor="bottom", x=0, font=dict(size=12)),
-                      yaxis=dict(title=ytitle, gridcolor="#f2f2f7", zeroline=False), xaxis=dict(gridcolor="#f2f2f7"),
+                      yaxis=dict(title=ytitle, gridcolor="#f2f2f7", zeroline=False), xaxis=XUTC,
                       font=dict(family=FONT, color="#1d1d1f"))
     return fig
 
@@ -468,12 +516,12 @@ def wl_chart(ser, name, title, unit, t0, cfg):
 
     fig.add_vline(x=pd.Timestamp(t0), line=dict(color="#8e8e93", dash="dot", width=1))
     if last_obs is not None:   # where the observations currently end
-        fig.add_annotation(x=last_obs, y=1.0, yref="paper", text=f"observed to {pd.Timestamp(last_obs).tz_localize('UTC').tz_convert(cfg['tz']):%a %H:%M}",
+        fig.add_annotation(x=last_obs, y=1.0, yref="paper", text=f"observed to {pd.Timestamp(last_obs).tz_localize('UTC').tz_convert(cfg['tz']):%a %H:%M %Z}",
                            showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=10, color="#6e6e73"))
     fig.update_layout(title=dict(text=title, font=dict(size=15), x=0, xanchor="left", y=0.98, yanchor="top"), height=340,
                       margin=dict(l=10, r=150 if bands else 20, t=78, b=10), paper_bgcolor="white",
                       plot_bgcolor="white", hovermode="x unified", legend=dict(orientation="h", y=1.08, yanchor="bottom", x=0, font=dict(size=12)),
-                      yaxis=dict(title=f"{unit} NAVD88", gridcolor="#f2f2f7", zeroline=False), xaxis=dict(gridcolor="#f2f2f7"),
+                      yaxis=dict(title=f"{unit} NAVD88", gridcolor="#f2f2f7", zeroline=False), xaxis=XUTC,
                       font=dict(family=FONT, color="#1d1d1f"))
     return fig
 
@@ -530,6 +578,7 @@ def gauge_map(g, domain, skill, aoi):
 # ------------------------------------------------------------------ page
 status = fetch_json("status.json")
 VER = (status or {}).get("updated", "")
+MANIFEST = fetch_json("manifest.json") or {}
 if not status:
     st.title("SPU Flood Forecast System")
     st.warning(f"No snapshot found at {URL or DIR}. The cluster publishes one every 5 minutes; try again shortly.")
@@ -559,9 +608,8 @@ with c_ctl:
         _view = st.session_state.get("view") or "Overview"   # the view chosen on the previous run (selector is below)
         auto = st.toggle("Auto-refresh", value=_view == "Forecast" and os.environ.get("SPU_NO_AUTO") != "1",
                          key=f"auto_{_view}", help="Reload the data every 60 s (on by default on the Forecast view)")
-        if st.button("Refresh now"):
-            st.cache_data.clear()
-            st.rerun()
+        # re-reads status.json for this viewer only (changed files follow from it); never the global cache
+        st.button("Refresh now", on_click=lambda: st.session_state.update(nonce=st.session_state.get("nonce", 0) + 1))
 st.caption(f"Cycles at {', '.join(f'{h:02d}z' for h in cfg['hours'])} UTC · thresholds at USGS 12113415: minor {cfg['minor_m'] * FT:.2f} ft, "
            f"major {cfg['major_m'] * FT:.2f} ft NAVD88 · snapshot {local(status['updated'], tz)}")
 view = st.segmented_control("View", ["Overview", "Forecast", "Analysis", "Compare", "Stations", "Jobs & logs", "About"], key="view", label_visibility="collapsed") or "Overview"
@@ -575,8 +623,9 @@ if view == "Overview":
         if latest:
             pk = fetch_csv(f"cycles/{pd.Timestamp(latest['t0']):%Y%m%dT%H}/peaks.csv")
             top = pk.loc[pk.south_park_m.idxmax()] if pk is not None and len(pk) else None
+            tzab = pd.Timestamp(latest["t0"]).tz_localize("UTC").tz_convert(tz).strftime("%Z")   # peaks.csv is in local time
             vals = [("Latest forecast", f"{pd.Timestamp(latest['t0']):%b %d %Hz}", local(latest["t0"], tz)),
-                    ("Peak at South Park", "—" if top is None else f"{top.south_park_m * F(u):.2f} {u}", "" if top is None else f"{top.day} {top.time} PST"),
+                    ("Peak at South Park", "—" if top is None else f"{top.south_park_m * F(u):.2f} {u}", "" if top is None else f"{top.day} {top.time} {tzab}"),
                     ("Flood class", "None" if top is None or not isinstance(top.flood, str) or not top.flood else top.flood.title(),
                      f"minor {cfg['minor_m'] * F(u):.2f}, major {cfg['major_m'] * F(u):.2f} {u}"),
                     ("Cycles", f"{len(recs)}", f"{sum(1 for r in recs if r.get('has_products'))} with products")]
@@ -651,10 +700,12 @@ if view == "Forecast":
                 else:
                     cols = [c for c in ("label", "n", "bias_m", "rmse_m", "storm_peak_error_m", "rmse_anomaly_m", "r", "note") if c in sa]
                     st.dataframe(sa[cols].rename(columns={"label": "gauge"}), hide_index=True, width="stretch")
-            with st.expander("Full report: 2 m flood map, forcing, skill by lead time"):
-                html = fetch(f"cycles/{key}/forecast_report.html")
+            if st.toggle("Show the full report: 2 m flood map, forcing, skill by lead time", key=f"report_{key}"):
+                html = fetch_report(f"cycles/{key}/forecast_report.html")
                 if html:
                     st.components.v1.html(html, height=1400, scrolling=True)
+                else:
+                    st.caption("The report could not be loaded; try again shortly.")
 
 if view == "Stations":
     g = fetch_csv("gauges.csv")
@@ -761,10 +812,9 @@ def analysis_tab():
                 obs = obs.resample("1h").first() if var == "wind_dir" else obs.resample("1h").mean()
     unit, scale = {"wl": ("cm", 100.0), "wind_ms": ("m/s", 1.0), "wind_dir": ("°", 1.0), "pressure_hpa": ("hPa", 1.0), "rain_mmh": ("mm/h", 1.0)}[var]
     rows, pairs, windows = [], [], []
-    from concurrent.futures import ThreadPoolExecutor
     _keys = [(RECORD.get(t0, "live") if set_ == "record" else set_, f"{pd.Timestamp(t0):%Y%m%dT%H}") for t0 in sel]   # archive files are <YYYYMMDDTHH>.json
-    with st.spinner(f"Loading {len(sel)} cycles…"), ThreadPoolExecutor(max_workers=12) as ex:
-        _recs = dict(zip(sel, ex.map(lambda k: archive_cycle(*k), _keys)))
+    with st.spinner(f"Loading {len(sel)} cycles…"):
+        _recs = dict(zip(sel, pmap(lambda k: archive_cycle(*k), _keys)))
     for t0 in sel:
         rec = _recs.get(t0)
         if not rec:
@@ -856,7 +906,7 @@ def analysis_tab():
             col = f"rgba(213, 94, 0, {frac:.2f})"
             f.add_trace(go.Scatter(x=w.index, y=w.values * sc_, name=lab(t0), mode="markers" if var == "wind_dir" else "lines",
                                    line=dict(color=col, width=1.4), marker=dict(color=col, size=3),
-                                   showlegend=False, hovertemplate=f"cycle {lab(t0)}<br>%{{x|%b %d %H:%M}}: %{{y:.2f}} {ax_unit}<extra></extra>"))
+                                   showlegend=False, hovertemplate=f"cycle {lab(t0)}<br>%{{x|%b %d %H:%M}} UTC: %{{y:.2f}} {ax_unit}<extra></extra>"))
         f.add_trace(go.Scatter(x=[None], y=[None], mode="lines", line=dict(color="rgba(213, 94, 0, 0.9)", width=2),
                                name=f"Forecasts, {n} cycles (darker = newer), lead {lead[0]}–{lead[1]} h" if run_ == "Forecast" else f"Nowcasts, {n} cycles"))
         if obs_trace is not None:   # observations on top of the forecast lines
@@ -865,7 +915,7 @@ def analysis_tab():
             for v, labl, col in ((cfg["minor_m"], "minor", NWS["minor"]), (cfg["major_m"], "major", NWS["major"])):
                 f.add_hline(y=v * sc_, line=dict(color=col, width=1, dash="dash"), opacity=0.7)
         f.update_layout(height=380, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="closest",
-                        legend=dict(orientation="h", y=1.08, x=0, font=dict(size=12)), xaxis=dict(gridcolor="#f2f2f7"),
+                        legend=dict(orientation="h", y=1.08, x=0, font=dict(size=12)), xaxis=XUTC,
                         yaxis=dict(title=ax_unit, gridcolor="#f2f2f7"), font=dict(family=FONT, color="#1d1d1f"))
         st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
     # scatter of all pairs
@@ -927,7 +977,6 @@ def _errors(model: pd.Series, obs: pd.Series, t0: pd.Timestamp) -> pd.DataFrame:
 
 
 def compare_tab():
-    from concurrent.futures import ThreadPoolExecutor
     idx = fetch_json("external/index.json")
     if not idx or not idx.get("cycles"):
         st.info("Other providers' forecasts appear here once the collector (scripts/external_forecasts.py) runs on Rougarou.")
@@ -964,8 +1013,7 @@ def compare_tab():
     def get(src):
         t = latest(src)
         return src, t, (ext_cycle(src, t) if t else None)
-    with ThreadPoolExecutor(8) as ex:
-        got = {k: (t, r) for k, t, r in ex.map(get, pick)}
+    got = {k: (t, r) for k, t, r in pmap(get, pick, 8)}
     f = go.Figure()
     if len(obs):
         f.add_trace(go.Scatter(x=obs.index, y=obs.values * sc, name="Observed", mode="markers",
@@ -992,7 +1040,7 @@ def compare_tab():
                                line=dict(color=C["fc"], width=2.6), hovertemplate=f"%{{y:.2f}} {ax}<extra>SFINCS</extra>"))
     f.add_vline(x=T, line=dict(color="#8e8e93", width=1, dash="dot"))
     f.update_layout(height=460, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
-                    legend=dict(orientation="h", y=-0.12, x=0, font=dict(size=12)), xaxis=dict(gridcolor="#f2f2f7"),
+                    legend=dict(orientation="h", y=-0.12, x=0, font=dict(size=12)), xaxis=XUTC,
                     yaxis=dict(title=ax, gridcolor="#f2f2f7"), font=dict(family=FONT, color="#1d1d1f"))
     st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
 
@@ -1029,8 +1077,8 @@ def compare_tab():
             return k, pd.Timestamp(t), ts(r.get("forecast", {}).get("Seattle_bay"))
         r = ext_cycle(k, t) or {}
         return k, pd.to_datetime(t, format="%Y%m%dT%H"), ts(r.get("series"))
-    with st.spinner(f"Loading {len(jobs)} cycles…"), ThreadPoolExecutor(12) as ex:
-        loaded = list(ex.map(load, jobs))
+    with st.spinner(f"Loading {len(jobs)} cycles…"):
+        loaded = pmap(load, jobs)
     errs = {}
     for k, t0, m in loaded:
         if len(m):
@@ -1070,7 +1118,10 @@ def compare_tab():
                      font=dict(family=FONT, color="#1d1d1f"))
     st.plotly_chart(f2, width="stretch", config=dict(displaylogo=False))
     tab = pd.DataFrame(rows).sort_values("MAE 0–24 h", na_position="last")
-    st.dataframe(tab, hide_index=True, width="stretch")
+    num = [c for c in tab if c not in ("Forecast", "Cycles")]
+    tab[num] = tab[num].apply(pd.to_numeric, errors="coerce")   # numeric for sorting; blanks shown as a dash
+    st.dataframe(tab.style.format("{:.1f}", subset=num, na_rep="–").format("{:.0f}", subset=[c for c in num if c.startswith("Within")], na_rep="–"),
+                 hide_index=True, width="stretch")
     st.caption(f"Errors are model minus observed, in cm, at 15-min steps where the gauge has data, counted from each cycle's own issue time; "
                f"accumulated over the cycles issued from {t_from:%b %d %H}z to {t_to - pd.Timedelta('1min'):%b %d %H}:59z UTC (Cycles column: how many per system). Lead windows with fewer than 20 matched values are left blank. "
                "Providers run at different hours, and our first hours start from a nowcast that follows the observed tide, so the "
@@ -1104,7 +1155,7 @@ if view == "About":
         card('<div class="k" style="color:#c85a17;font-weight:600">FORECAST</div><div style="margin-top:6px">The model run <b>7 days ahead</b> from the end state of the nowcast, driven by forecasts: '
              'NOAA STOFS ocean levels (tide plus surge, corrected against the gauges), the Northwest River Forecast Center flow for the Green River, rain-based estimates for the Black River, '
              'and HRRR (first 48 h) then GFS weather: wind, pressure and rain. In the charts it is the <span style="color:#ff9f0a;font-weight:600">orange</span> line, starting at the cycle time. '
-             'The South Park forecast includes a +3.9 cm high-water correction from the model calibration.</div>')
+             f'The South Park forecast includes a {cfg.get("hwc_m", 0.0) * 100:+.1f} cm high-water correction from the model calibration.</div>')
     st.markdown("## A forecast cycle")
     st.markdown("Cycles are named after the NOAA model cycle time they use, 00z and 12z (UTC). NOAA posts the ocean forecast about 5 to 6 hours after that time, so the "
                 "cycle then runs in four stages, shown on the Overview: **Preprocessing** (download all inputs, build the two runs), **Nowcast** (10 min, or up to an hour after a cold start), "
@@ -1112,7 +1163,8 @@ if view == "About":
                 "from cycle to cycle. Products for the 00z cycle are ready around 10 to 11 UTC (2 to 3 am Pacific); for 12z around 10 to 11 pm UTC.")
     st.markdown("## Reading the charts")
     st.markdown("Black is observed. Where an older cycle's orange line overlaps the black line, the gap is forecast error at that lead time; the gap between teal and black is the model's own error. "
-                "Dashed lines at South Park are the minor and major flood levels at USGS gauge 12113415 and, in purple, the gate level at which streets flooded in the SPU pump-station log (11.6 ft). "
+                "Dashed lines at South Park are the minor and major flood levels at USGS gauge 12113415 and, in purple, the gate level at which streets flooded in the SPU pump-station log"
+                + (f" ({cfg['street_ft']:.1f} ft). " if cfg.get("street_ft") else ". ") +
                 "The 2 m flood map in each cycle's report shows where the forecast maximum water level stands above the ground around the pump station: blue from the river and bay, green where rain ponds higher than the river could reach.")
     st.markdown("## Where the numbers come from")
     st.markdown("Ocean: NOAA STOFS-2D-Global and CO-OPS gauges 9447130 (Seattle), 9446484 (Tacoma). Rivers: NWS/NWRFC forecast point AUBW1 (Green River near Auburn), USGS 12113344 (Kent), "
@@ -1120,7 +1172,18 @@ if view == "About":
                 "The system runs on The Water Institute's Rougarou cluster; this page reads a snapshot it publishes every 5 minutes, so it is 5 to 10 minutes behind.")
     st.caption("Experimental guidance, not an official flood warning. For warnings see the National Weather Service Seattle office.")
 
+@st.fragment(run_every=60)
+def _auto_refresh():
+    """Every 60 s: re-read status.json (its key changes each minute) and rerun the page when a new snapshot is out,
+    or every 5 min for the live observations. Only this viewer's page reruns; the shared cache is left alone."""
+    now = time.time()
+    st.session_state.setdefault("last_full", now)
+    new = (fetch_json("status.json") or {}).get("updated", VER)
+    if new != VER or now - st.session_state["last_full"] >= 300:
+        st.session_state["last_full"] = now
+        st.rerun(scope="app")
+
+
 if auto:
-    time.sleep(60)
-    st.cache_data.clear()
-    st.rerun()
+    st.session_state["last_full"] = time.time()
+    _auto_refresh()
