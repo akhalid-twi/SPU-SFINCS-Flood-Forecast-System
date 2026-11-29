@@ -564,7 +564,7 @@ with c_ctl:
             st.rerun()
 st.caption(f"Cycles at {', '.join(f'{h:02d}z' for h in cfg['hours'])} UTC · thresholds at USGS 12113415: minor {cfg['minor_m'] * FT:.2f} ft, "
            f"major {cfg['major_m'] * FT:.2f} ft NAVD88 · snapshot {local(status['updated'], tz)}")
-view = st.segmented_control("View", ["Overview", "Forecast", "Analysis", "Stations", "Jobs & logs", "About"], key="view", label_visibility="collapsed") or "Overview"
+view = st.segmented_control("View", ["Overview", "Forecast", "Analysis", "Compare", "Stations", "Jobs & logs", "About"], key="view", label_visibility="collapsed") or "Overview"
 
 if view == "Overview":
     if not recs:
@@ -907,6 +907,173 @@ def analysis_tab():
 if view == "Analysis":
     unit_ = unit
     analysis_tab()
+
+# ------------------------------------------------------------------ other providers' forecasts at Seattle
+EXT_STYLE = {"petss": ("#009E73", "solid"), "sscofs": ("#CC79A7", "solid"), "ciops": ("#56B4E9", "solid"),
+             "stofs2d": ("#E69F00", "dash"), "stofs3d": ("#0072B2", "dash"), "nwm": ("#8B5A2B", "dot")}
+LEADS = [(0, 24), (24, 48), (48, 72), (72, 120)]
+
+
+def ext_cycle(src: str, t0: str):
+    return fetch_json(f"external/{src}/{t0}.json")
+
+
+def _errors(model: pd.Series, obs: pd.Series, t0: pd.Timestamp) -> pd.DataFrame:
+    """Model minus observed at the model's 15-min times, with lead [h] from the cycle time."""
+    m = model[model.index >= t0]
+    o = obs.reindex(m.index, method="nearest", tolerance=pd.Timedelta("8min"))
+    e = (m - o).dropna()
+    return pd.DataFrame({"err": e.values, "lead": (e.index - t0) / pd.Timedelta("1h")})
+
+
+def compare_tab():
+    from concurrent.futures import ThreadPoolExecutor
+    idx = fetch_json("external/index.json")
+    if not idx or not idx.get("cycles"):
+        st.info("Other providers' forecasts appear here once the collector (scripts/external_forecasts.py) runs on Rougarou.")
+        return
+    meta = idx.get("sources", {})
+    ext = {k: sorted(v) for k, v in idx["cycles"].items() if v}
+    name = lambda k: meta.get(k, {}).get("label", k)
+    sc, ax = (FT, "ft NAVD88") if unit == "ft" else (1.0, "m NAVD88")
+    now = pd.Timestamp.utcnow().tz_localize(None)
+    st.markdown("## Other forecasts at Seattle")
+    st.caption("Public water-level forecasts from other systems at the Seattle tide gauge (NOAA 9447130), against ours and the gauge. "
+               "None of them has a point on the Duwamish, so the comparison is at Seattle only. Every series is converted to NAVD88 "
+               "(details at the bottom). For each provider the chart shows its latest cycle issued no more than 3 h after our cycle.")
+    ours = sorted(RECORD)
+    c1, c2 = st.columns([2, 3])
+    with c1:
+        t_sel = st.selectbox("Our cycle", ours[::-1], key="cmp_cycle",
+                             format_func=lambda t: f"{pd.Timestamp(t):%a %b %d, %H}z · {local(t, tz)}")
+    with c2:
+        pick = st.multiselect("Providers", list(ext), default=list(ext), format_func=name, key="cmp_src")
+    if not t_sel:
+        return
+    T = pd.Timestamp(t_sel)
+    end = T + pd.Timedelta("5D")
+    rec = archive_cycle(RECORD[t_sel], f"{T:%Y%m%dT%H}") or {}
+    our = ts(rec.get("forecast", {}).get("Seattle_bay"))
+    obs = live_obs("Seattle_bay", str((T - pd.Timedelta("1D")).floor("1h")), str(min(now, end).floor("5min")))
+    obs = obs.resample("15min").mean().dropna() if len(obs) else obs
+
+    def latest(src):
+        c = [t for t in ext.get(src, []) if pd.to_datetime(t, format="%Y%m%dT%H") <= T + pd.Timedelta("3h")]
+        return c[-1] if c else None
+
+    def get(src):
+        t = latest(src)
+        return src, t, (ext_cycle(src, t) if t else None)
+    with ThreadPoolExecutor(8) as ex:
+        got = {k: (t, r) for k, t, r in ex.map(get, pick)}
+    f = go.Figure()
+    if len(obs):
+        f.add_trace(go.Scatter(x=obs.index, y=obs.values * sc, name="Observed", mode="markers",
+                               marker=dict(color=C["obs"], size=3.5, opacity=0.75), hovertemplate=f"%{{y:.2f}} {ax}<extra>Observed</extra>"))
+    for k in pick:
+        t_ext, r = got.get(k, (None, None))
+        if not r:
+            continue
+        col, dash = EXT_STYLE.get(k, ("#8e8e93", "solid"))
+        s_ = ts(r.get("series"))
+        s_ = s_[s_.index <= end]
+        lo, hi = ts(r.get("low")), ts(r.get("high"))
+        if len(lo) and len(hi):
+            lo, hi = lo[lo.index <= end], hi[hi.index <= end]
+            f.add_trace(go.Scatter(x=list(hi.index) + list(lo.index[::-1]), y=list(hi.values * sc) + list(lo.values[::-1] * sc),
+                                   fill="toself", fillcolor="rgba(0,158,115,0.12)", line=dict(width=0), hoverinfo="skip",
+                                   name=f"{name(k)} 10–90% range"))
+        lab_ = f"{name(k)} · {pd.to_datetime(t_ext, format='%Y%m%dT%H'):%b %d %H}z"
+        f.add_trace(go.Scatter(x=s_.index, y=s_.values * sc, name=lab_, mode="lines", line=dict(color=col, width=1.6, dash=dash),
+                               hovertemplate=f"%{{y:.2f}} {ax}<extra>{lab_}</extra>"))
+    if len(our):
+        our_ = our[our.index <= end]
+        f.add_trace(go.Scatter(x=our_.index, y=our_.values * sc, name=f"SFINCS (ours) · {T:%b %d %H}z", mode="lines",
+                               line=dict(color=C["fc"], width=2.6), hovertemplate=f"%{{y:.2f}} {ax}<extra>SFINCS</extra>"))
+    f.add_vline(x=T, line=dict(color="#8e8e93", width=1, dash="dot"))
+    f.update_layout(height=460, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
+                    legend=dict(orientation="h", y=-0.12, x=0, font=dict(size=12)), xaxis=dict(gridcolor="#f2f2f7"),
+                    yaxis=dict(title=ax, gridcolor="#f2f2f7"), font=dict(family=FONT, color="#1d1d1f"))
+    st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
+
+    # skill over recent cycles, every provider scored on its own cycles and leads
+    st.markdown("**Skill at Seattle over recent cycles**")
+    days = st.slider("Cycles issued in the last (days)", 2, 30, 7, key="cmp_days")
+    t_from = now - pd.Timedelta(days=days)
+    ob = live_obs("Seattle_bay", str(t_from.floor("1h")), str(now.floor("5min")))
+    ob = ob.resample("15min").mean().dropna() if len(ob) else ob
+    if ob.empty:
+        st.info("No Seattle observations available right now.")
+        return
+    jobs = [("ours", t) for t in ours if pd.Timestamp(t) >= t_from] + \
+           [(k, t) for k in pick for t in ext[k] if pd.to_datetime(t, format="%Y%m%dT%H") >= t_from]
+
+    def load(job):
+        k, t = job
+        if k == "ours":
+            r = archive_cycle(RECORD[t], f"{pd.Timestamp(t):%Y%m%dT%H}") or {}
+            return k, pd.Timestamp(t), ts(r.get("forecast", {}).get("Seattle_bay"))
+        r = ext_cycle(k, t) or {}
+        return k, pd.to_datetime(t, format="%Y%m%dT%H"), ts(r.get("series"))
+    with st.spinner(f"Loading {len(jobs)} cycles…"), ThreadPoolExecutor(12) as ex:
+        loaded = list(ex.map(load, jobs))
+    errs = {}
+    for k, t0, m in loaded:
+        if len(m):
+            errs.setdefault(k, []).append(_errors(m, ob, t0).assign(cycle=t0))
+    rows, curve = [], []
+    for k, parts in errs.items():
+        e = pd.concat(parts)
+        if e.empty:
+            continue
+        lab_ = "SFINCS (ours)" if k == "ours" else name(k)
+        row = {"Forecast": lab_, "Cycles": int(e.cycle.nunique())}
+        for lo, hi in LEADS:
+            x = e[(e.lead >= lo) & (e.lead < hi)].err
+            row[f"MAE {lo}–{hi} h"] = round(x.abs().mean() * 100, 1) if len(x) >= 20 else None
+        x = e[e.lead < 48].err
+        row["Bias 0–48 h"] = round(x.mean() * 100, 1) if len(x) else None
+        row["RMSE 0–48 h"] = round(float((x ** 2).mean() ** 0.5) * 100, 1) if len(x) else None
+        row["Within 4 cm, 0–48 h (%)"] = round((x.abs() <= 0.04).mean() * 100) if len(x) else None
+        rows.append(row)
+        g = e.assign(b=(e.lead // 6) * 6).groupby("b").err
+        curve.append((k, lab_, g.apply(lambda v: v.abs().mean() * 100), g.size()))
+    if not rows:
+        st.info("No cycles with observations in this window yet.")
+        return
+    f2 = go.Figure()
+    for k, lab_, mae, n in curve:
+        mae = mae[n >= 10]
+        col, dash = (C["fc"], "solid") if k == "ours" else EXT_STYLE.get(k, ("#8e8e93", "solid"))
+        f2.add_trace(go.Scatter(x=mae.index + 3, y=mae.values, name=lab_, mode="lines+markers",
+                                line=dict(color=col, width=2.6 if k == "ours" else 1.6, dash=dash), marker=dict(size=8 if k == "ours" else 6),
+                                hovertemplate=f"lead %{{x:.0f}} h: %{{y:.1f}} cm<extra>{lab_}</extra>"))
+    f2.add_hline(y=4, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text="4 cm target", annotation_position="top left")
+    f2.update_layout(height=340, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="closest",
+                     legend=dict(orientation="h", y=-0.2, x=0, font=dict(size=12)),
+                     xaxis=dict(title="forecast lead (h), 6-h bins", gridcolor="#f2f2f7", range=[0, 120]),
+                     yaxis=dict(title="mean absolute error (cm)", gridcolor="#f2f2f7", rangemode="tozero"),
+                     font=dict(family=FONT, color="#1d1d1f"))
+    st.plotly_chart(f2, width="stretch", config=dict(displaylogo=False))
+    tab = pd.DataFrame(rows).sort_values("MAE 0–24 h", na_position="last")
+    st.dataframe(tab, hide_index=True, width="stretch")
+    st.caption(f"Errors are model minus observed, in cm, at 15-min steps where the gauge has data, counted from each cycle's own issue time; "
+               f"cycles issued since {t_from:%b %d %H}z UTC. Lead windows with fewer than 20 matched values are left blank. "
+               "Providers run at different hours, and our first hours start from a nowcast that follows the observed tide, so the "
+               "shortest leads are not strictly like for like.")
+    with st.expander("About these forecasts and their datums"):
+        for k in ext:
+            m_ = meta.get(k, {})
+            st.markdown(f"**{name(k)}**: {m_.get('model', '')}. Cycles {', '.join(f'{h:02d}z' for h in m_.get('hours', []))}. "
+                        f"Datum: {m_.get('datum', '')}.")
+        st.markdown("At 9447130, MLLW is 0.715 m below NAVD88 and MSL is 1.309 m above it (NOAA CO-OPS datums). SSCOFS and CIOPS report "
+                    "height above their own model zero, so each cycle carries an offset fitted from the previous 14 days of the model's own "
+                    "analysis against the gauge. NOAA's public SSCOFS plots apply an adjustment that is not documented, so values here can "
+                    "differ from tidesandcurrents.noaa.gov.")
+
+
+if view == "Compare":
+    compare_tab()
 
 if view == "About":
     st.markdown("## What this is")
