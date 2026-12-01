@@ -22,6 +22,7 @@ import requests
 import streamlit as st
 
 FT = 3.28084
+TOL_M, TOL_HIT = 0.0762, 0.80   # SPU success criterion: within +/-0.25 ft (3 in) of observed at least 80% of the time
 STAGES = [("prep", "Preprocessing"), ("an", "Nowcast"), ("fc", "Forecast"), ("pp", "Products")]
 # in order along the river, from Elliott Bay upstream
 STATIONS = [("Seattle_bay", "1 · Elliott Bay, Seattle (NOAA 9447130), the ocean end"),
@@ -845,7 +846,7 @@ def analysis_tab():
                 row[k] = met[k] * (scale if k != "r2" else 1)
         if var == "wl" and met.get("n", 0):
             e = (m - o).dropna()
-            row["within_4cm"] = float((e.abs() <= 0.04).mean())
+            row["within_3in"] = float((e.abs() <= TOL_M).mean())
         rows.append(row)
         pairs.append(pd.DataFrame({"model": m, "obs": o}).dropna().assign(cycle=t0))
         windows.append((t0, m))
@@ -865,20 +866,20 @@ def analysis_tab():
              ("Worst cycle", f"{good.mae.max():.1f} {unit}", good.loc[good.mae.idxmax(), "cycle"])]
     if "r2" in good:
         tiles.append(("R², mean", f"{good.r2.mean():.3f}", f"median {good.r2.median():.3f}"))
-    if "within_4cm" in good:
-        tiles.append(("Within 4 cm", f"{good.within_4cm.mean() * 100:.0f}%", "of all paired values (client target)"))
+    if "within_3in" in good:
+        tiles.append(("Within ±3 in", f"{good.within_3in.mean() * 100:.0f}%", f"of all paired values (SPU target {TOL_HIT:.0%})"))
     st.markdown('<div class="tiles">' + "".join(f'<div class="card tile">{metric(k, v, s_)}</div>' for k, v, s_ in tiles[:4]) + '</div>', unsafe_allow_html=True)
     if len(tiles) > 4:
         st.markdown('<div class="tiles">' + "".join(f'<div class="card tile">{metric(k, v, s_)}</div>' for k, v, s_ in tiles[4:]) + '</div>', unsafe_allow_html=True)
     # metrics by cycle
     x = pd.to_datetime(good.cycle.str.replace(" UTC", ""))
-    figs = [("mae", f"MAE ({unit})")] + ([("r2", "R²")] if "r2" in good else []) + ([("within_4cm", "Within 4 cm (%)")] if "within_4cm" in good else []) + ([("bias", f"Bias ({unit})")])
+    figs = [("mae", f"MAE ({unit})")] + ([("r2", "R²")] if "r2" in good else []) + ([("within_3in", "Within ±3 in (%)")] if "within_3in" in good else []) + ([("bias", f"Bias ({unit})")])
     cols = st.columns(len(figs))
     for c, (k, t) in zip(cols, figs):
-        y = good[k] * (100 if k == "within_4cm" else 1)
+        y = good[k] * (100 if k == "within_3in" else 1)
         f = go.Figure(go.Scatter(x=x, y=y, mode="lines+markers", line=dict(color=C["blue"], width=2), marker=dict(size=4)))
-        if k == "mae" and var == "wl":
-            f.add_hline(y=4, line=dict(color=C["red"], dash="dot", width=1), annotation_text="4 cm target", annotation_position="top left")
+        if k == "within_3in":
+            f.add_hline(y=TOL_HIT * 100, line=dict(color=C["red"], dash="dot", width=1), annotation_text=f"SPU target {TOL_HIT:.0%}", annotation_position="bottom left")
         f.update_layout(title=dict(text=f"{t} by forecast cycle", font=dict(size=13)), height=260, margin=dict(l=10, r=10, t=40, b=10),
                         paper_bgcolor="white", plot_bgcolor="white", xaxis=dict(gridcolor="#f2f2f7"), yaxis=dict(gridcolor="#f2f2f7"), font=dict(family=FONT))
         with c:
@@ -940,9 +941,9 @@ def analysis_tab():
     with cB:
         st.markdown("**By forecast cycle**")
         show = good.drop(columns=["coverage"]).copy()
-        if "within_4cm" in show:
-            show["within_4cm"] = (show.within_4cm * 100).round(0).astype(int).astype(str) + "%"
-        ren = {"mae": f"MAE {unit}", "bias": f"bias {unit}", "rmse": f"RMSE {unit}", "r2": "R²", "within_4cm": "within 4 cm", "n": "matched values"}
+        if "within_3in" in show:
+            show["within_3in"] = (show.within_3in * 100).round(0).astype(int).astype(str) + "%"
+        ren = {"mae": f"MAE {unit}", "bias": f"bias {unit}", "rmse": f"RMSE {unit}", "r2": "R²", "within_3in": "within ±3 in", "n": "matched values"}
         st.dataframe(show.iloc[::-1].rename(columns=ren).round(3), hide_index=True, width="stretch", height=430)
         step = "15-minute" if var == "wl" else ("3-hour" if var == "rain_mmh" else "hourly")
         st.caption(f"A matched value is one {step} {'forecast' if run_ == 'Forecast' else 'nowcast'} value and the observation at the same time "
@@ -1096,25 +1097,32 @@ def compare_tab():
         x = e[e.lead < 48].err
         row["Bias 0–48 h"] = round(x.mean() * 100, 1) if len(x) else None
         row["RMSE 0–48 h"] = round(float((x ** 2).mean() ** 0.5) * 100, 1) if len(x) else None
-        row["Within 4 cm, 0–48 h (%)"] = round((x.abs() <= 0.04).mean() * 100) if len(x) else None
+        row["Within ±3 in, 0–48 h (%)"] = round((x.abs() <= TOL_M).mean() * 100) if len(x) else None
         rows.append(row)
         g = e.assign(b=(e.lead // 6) * 6).groupby("b").err
-        curve.append((k, lab_, g.apply(lambda v: v.abs().mean() * 100), g.size()))
+        curve.append((k, lab_, g.apply(lambda v: v.abs().mean() * 100), g.apply(lambda v: (v.abs() <= TOL_M).mean() * 100), g.size()))
     if not rows:
         st.info("No cycles with observations in this window yet.")
         return
+    hit_view = st.radio("Chart", ["Within ±3 in (%)", "Mean absolute error (cm)"], horizontal=True, key="cmp_metric",
+                        label_visibility="collapsed") == "Within ±3 in (%)"
     f2 = go.Figure()
-    for k, lab_, mae, n in curve:
-        mae = mae[n >= 10]
+    for k, lab_, mae, hit, n in curve:
+        y = (hit if hit_view else mae)[n >= 10]
         col, dash = (C["fc"], "solid") if k == "ours" else EXT_STYLE.get(k, ("#8e8e93", "solid"))
-        f2.add_trace(go.Scatter(x=mae.index + 3, y=mae.values, name=lab_, mode="lines+markers",
+        f2.add_trace(go.Scatter(x=y.index + 3, y=y.values, name=lab_, mode="lines+markers",
                                 line=dict(color=col, width=2.6 if k == "ours" else 1.6, dash=dash), marker=dict(size=8 if k == "ours" else 6),
-                                hovertemplate=f"lead %{{x:.0f}} h: %{{y:.1f}} cm<extra>{lab_}</extra>"))
-    f2.add_hline(y=4, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text="4 cm target", annotation_position="top left")
+                                hovertemplate=f"lead %{{x:.0f}} h: %{{y:.{0 if hit_view else 1}f}}{'%' if hit_view else ' cm'}<extra>{lab_}</extra>"))
+    if hit_view:
+        f2.add_hline(y=TOL_HIT * 100, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text=f"SPU target: {TOL_HIT:.0%} within ±3 in",
+                     annotation_position="bottom left")
+    else:
+        f2.add_hline(y=TOL_M * 100, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text="±3 in (7.6 cm)", annotation_position="top left")
     f2.update_layout(height=340, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="closest",
                      legend=dict(orientation="h", y=-0.2, x=0, font=dict(size=12)),
                      xaxis=dict(title="forecast lead (h), 6-h bins", gridcolor="#f2f2f7", range=[0, 120]),
-                     yaxis=dict(title="mean absolute error (cm)", gridcolor="#f2f2f7", rangemode="tozero"),
+                     yaxis=dict(title="values within ±3 in (%)" if hit_view else "mean absolute error (cm)", gridcolor="#f2f2f7",
+                                rangemode="tozero", range=[0, 100] if hit_view else None),
                      font=dict(family=FONT, color="#1d1d1f"))
     st.plotly_chart(f2, width="stretch", config=dict(displaylogo=False))
     tab = pd.DataFrame(rows).sort_values("MAE 0–24 h", na_position="last")
