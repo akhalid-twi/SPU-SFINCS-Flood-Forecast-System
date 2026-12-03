@@ -10,9 +10,11 @@ Data source, first one found:
 from __future__ import annotations
 
 import json
+import re
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -23,10 +25,15 @@ import streamlit as st
 
 FT = 3.28084
 TOL_M, TOL_HIT = 0.0762, 0.80   # SPU success criterion: within +/-0.25 ft (3 in) of observed at least 80% of the time
+
+
+def err_unit(u: str) -> tuple[str, float]:
+    """Unit and factor from metres for small water-level differences (errors): inches with ft, centimetres with m."""
+    return ("in", 39.3701) if u == "ft" else ("cm", 100.0)
 STAGES = [("prep", "Preprocessing"), ("an", "Nowcast"), ("fc", "Forecast"), ("pp", "Products")]
 # in order along the river, from Elliott Bay upstream
 STATIONS = [("Seattle_bay", "1 · Elliott Bay, Seattle (NOAA 9447130), the ocean end"),
-            ("SouthPark_PumpStation", "2 · South Park pump station, 640 S Riverside Dr (no gauge here: Seattle downstream and the USGS gauge upstream for reference)"),
+            ("SouthPark_PumpStation", "2 · South Park pump station, 640 S Riverside Dr (no gauge here; nearby gauges shown)"),
             ("USGS_12113415", "3 · Duwamish at E Marginal Way Bridge, South Park (USGS 12113415), 1.5 km upstream of the pump station"),
             ("USGS_12113390", "4 · Duwamish at Golf Course, Tukwila (USGS 12113390)"),
             ("USGS_12113344", "5 · Green River at 200th St, Kent (USGS 12113344), the upstream end of the tide")]
@@ -38,6 +45,156 @@ NWS = {"action": "#FFD700", "minor": "#FF9900", "moderate": "#FF0000", "major": 
 MAP = getattr(go, "Scattermap", None) or go.Scattermapbox      # plotly >= 6 renamed the map traces
 MAPKEY = "map" if hasattr(go, "Scattermap") else "mapbox"
 XUTC = dict(title=dict(text="UTC", font=dict(size=11)), hoverformat="%a %b %d %H:%M UTC", gridcolor="#f2f2f7")   # model and obs times are UTC
+TZ = "America/Los_Angeles"   # local zone for the UTC / Pacific switch (replaced by the configured zone once status.json is read)
+
+
+def _times(x) -> pd.Series | None:
+    """x as datetimes when it is a time axis (datetime64, Timestamps or ISO strings), else None."""
+    if x is None or len(x) == 0:
+        return None
+    a = pd.Series(np.asarray(x, dtype=object) if not isinstance(x, np.ndarray) else x)
+    if np.issubdtype(a.dtype, np.datetime64):
+        return pd.to_datetime(a)
+    v = a.dropna()
+    if not len(v):
+        return None
+    if isinstance(v.iloc[0], (pd.Timestamp, np.datetime64, datetime)) or (isinstance(v.iloc[0], str) and re.match(r"\d{4}-\d\d-\d\d", v.iloc[0])):
+        t = pd.to_datetime(a, errors="coerce")
+        return t if t.notna().any() else None
+    return None
+
+
+def _shift(v, tz):
+    """One UTC time (shape or annotation position) to local wall-clock time; anything else unchanged."""
+    t = _times([v]) if v is not None and not isinstance(v, (int, float)) else None
+    return v if t is None or pd.isna(t.iloc[0]) else t.iloc[0].tz_localize("UTC").tz_convert(tz).tz_localize(None)
+
+
+def to_local(fig: go.Figure, tz: str) -> str | None:
+    """Move every UTC time on the figure (traces, shapes, annotations, hover text) to local wall-clock time.
+    Returns the zone label (e.g. 'PST' or 'PST/PDT') or None if the figure has no time axis."""
+    zones = set()
+    for tr in fig.data:
+        t = _times(getattr(tr, "x", None))
+        if t is None:
+            continue
+        lt = t.dt.tz_localize("UTC").dt.tz_convert(tz)
+        zones |= set(lt.dropna().dt.strftime("%Z"))
+        tr.x = lt.dt.tz_localize(None).values
+        if getattr(tr, "hovertemplate", None):
+            tr.hovertemplate = tr.hovertemplate.replace(" UTC", "")
+    if not zones:
+        return None
+    for sh in fig.layout.shapes or []:
+        if str(sh.xref or "x").startswith("x") and "domain" not in str(sh.xref or ""):
+            sh.x0, sh.x1 = _shift(sh.x0, tz), _shift(sh.x1, tz)
+    for an in fig.layout.annotations or []:
+        if str(an.xref or "x").startswith("x") and "domain" not in str(an.xref or ""):
+            an.x = _shift(an.x, tz)
+    lab = "/".join(sorted(zones))
+    fig.update_xaxes(title_text=lab, hoverformat=f"%a %b %d %H:%M {lab}")
+    return lab
+
+
+def fig_table(fig: go.Figure, tlab: str) -> pd.DataFrame:
+    """The time series of a figure as one table: a time column and one column per trace (ensemble bands as low/high)."""
+    ytitle = fig.layout.yaxis.title.text if fig.layout.yaxis and fig.layout.yaxis.title else ""
+    cols = {}
+    for i, tr in enumerate(fig.data):
+        t, y = _times(getattr(tr, "x", None)), getattr(tr, "y", None)
+        if t is None or y is None:
+            continue
+        name = str(tr.name or f"series {i + 1}") + (f" [{ytitle}]" if ytitle else "")
+        y = pd.to_numeric(pd.Series(np.asarray(y, dtype=object)), errors="coerce")
+        if getattr(tr, "fill", None) == "toself":                      # band drawn as high edge, then low edge reversed
+            n = len(t) // 2
+            parts = {name + " high": (t[:n], y[:n]), name + " low": (t[n:][::-1], y[n:][::-1])}
+        else:
+            parts = {name: (t, y)}
+        for nm, (tt, yy) in parts.items():
+            sr = pd.Series(yy.values, index=pd.DatetimeIndex(tt.values)).dropna()
+            if len(sr):
+                while nm in cols:
+                    nm += " "
+                cols[nm] = sr[~sr.index.duplicated()]
+    if not cols:
+        return pd.DataFrame()
+    df = pd.DataFrame(cols).sort_index().round(3)
+    df.index.name = f"time ({tlab})"
+    return df.reset_index()
+
+
+def short_col(c: str) -> str:
+    """Compact table header: unit and explanations dropped (they go to the caption and the hover text)."""
+    c = re.sub(r"\s*\[[^\]]*\]$", "", str(c))
+    m = re.match(r"(Upstream|Downstream) gauge: (USGS|NOAA)[^(]*\((\d+)\)", c)
+    if m:
+        return f"{m[1]} {m[2]} {m[3]}"
+    m = re.match(r".*?(\S+) 10–90% range (high|low)$", c)                       # ensemble band edges, e.g. 'P-ETSS high'
+    if m:
+        return f"{m[1]} {m[2]}"
+    m = re.match(r"\w{3} (\w{3} \d\d), (\d\d:\d\d) \w+ \((\d\dz)\)", c)        # cycle name, e.g. 'Sat Nov 28, 16:00 PST (00z)'
+    if m:
+        return f"{m[1]} {m[2]} ({m[3]})"
+    c = re.sub(r"\s*\([^)]*\)", "", c).strip()
+    return c if len(c) <= 24 else c[:23] + "…"
+
+
+def show_fig(fig: go.Figure, key: str, table: bool = True, config: dict | None = None, start=None):
+    """Draw a figure in the selected time zone; with table=True a Chart / Table switch, the table downloadable as CSV.
+    ``start`` (UTC): the table starts there, i.e. at the forecast cycle time; the chart keeps its full range."""
+    local = st.session_state.get("tzmode", "Pacific") == "Pacific"
+    lab = (to_local(fig, TZ) if local else None) or "UTC"
+    ly = fig.layout.legend.y if fig.layout.legend else None
+    if ly is not None and ly < 0:   # legend under the plot: keep it clear of the dates and the time-zone axis title
+        fig.update_layout(legend=dict(y=min(ly, -0.24), yanchor="top"))
+    if fig.layout.margin and (fig.layout.margin.l or 0) < 55:   # room for the y tick labels and the axis title side by side
+        fig.update_layout(margin=dict(l=60))
+    fig.update_yaxes(automargin=True, title_standoff=6)
+    view = (st.segmented_control("Show as", ["Chart", "Table"], default="Chart", key=f"tv_{key}", label_visibility="collapsed")
+            or "Chart") if table else "Chart"
+    if view == "Table":
+        df = fig_table(fig, lab)
+        if start is not None and not df.empty:
+            t0 = pd.Timestamp(start)
+            t0 = t0.tz_localize("UTC").tz_convert(TZ).tz_localize(None) if lab != "UTC" else t0
+            df = df[df.iloc[:, 0] >= t0]
+            st.caption(f"From the forecast cycle time, {t0:%a %b %d %H:%M} {lab}.")
+        if df.empty:
+            st.caption("No time series to tabulate.")
+        else:
+            full = df                                                   # the CSV keeps the full column names
+            names, seen = {}, set()
+            for c in df.columns[1:]:
+                n = short_col(c)
+                while n in seen:
+                    n += " "
+                seen.add(n)
+                names[c] = n
+            yt = fig.layout.yaxis.title.text if fig.layout.yaxis and fig.layout.yaxis.title and fig.layout.yaxis.title.text else ""
+            df = df.rename(columns=names)
+            colcfg = {n: st.column_config.NumberColumn(n, help=c, format="%.2f") for c, n in names.items()}
+            colcfg[df.columns[0]] = st.column_config.DatetimeColumn(df.columns[0], format="YYYY-MM-DD HH:mm")
+            if yt:
+                st.caption(f"Values in {yt}. Hover a column header for its full name.")
+            meta = fig.layout.meta if isinstance(fig.layout.meta, dict) else {}
+            bands = sorted(meta.get("bands") or [], key=lambda b: b[1])
+            if bands:   # shade each value by the highest threshold it reaches (colours as on the chart)
+                def tint(v):
+                    hit = [b for b in bands if pd.notna(v) and v >= b[1]]
+                    if not hit:
+                        return ""
+                    h = hit[-1][2].lstrip("#")
+                    return f"background-color: rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},0.35)"
+                st.caption("Shaded where the level reaches a threshold: " + " · ".join(f"{lab} ≥ {v:.2f}" for lab, v, _ in bands) + ".")
+                st.dataframe(df.style.map(tint, subset=df.columns[1:]).format(precision=2, subset=df.columns[1:]),
+                             hide_index=True, width="stretch", height=min(420, 38 + 35 * len(df)), column_config=colcfg)
+            else:
+                st.dataframe(df, hide_index=True, width="stretch", height=min(420, 38 + 35 * len(df)), column_config=colcfg)
+            st.download_button("Download CSV", full.to_csv(index=False).encode(), file_name=f"{re.sub(r'[^A-Za-z0-9_-]+', '_', key)}.csv",
+                               mime="text/csv", key=f"dl_{key}")
+    else:
+        st.plotly_chart(fig, width="stretch", config=config or dict(displaylogo=False), key=f"pc_{key}")
 FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Inter, sans-serif"
 
 st.set_page_config(page_title="SPU Flood Forecast System", page_icon="🌊", layout="wide", initial_sidebar_state="collapsed")
@@ -344,9 +501,9 @@ def met_section(ser: dict, t0):
     st.caption("What the model was driven by at Boeing Field (nowcast: HRRR analyses; forecast: HRRR to 48 h, then GFS), against what the "
                "Boeing Field weather station (NWS KBFI, about 2 km from the pump station) measured, fetched live. Station rain is reported as 3-hour totals.")
     cfg_ = dict(displaylogo=False)
-    st.plotly_chart(met_fig(frc, obs, "wind_ms", "Wind speed at Boeing Field (hover for direction)", "m/s", t0, "wind_ms"), width="stretch", config=cfg_)
-    st.plotly_chart(met_fig(frc, obs, "pressure_hpa", "Mean sea level pressure at Boeing Field", "hPa", t0, "pressure_hpa"), width="stretch", config=cfg_)
-    st.plotly_chart(met_fig(frc, obs, "rain_mmh", "Rain at Boeing Field", "mm/h", t0, "rain3h_mm", bars=True, obs_rate=True), width="stretch", config=cfg_)
+    show_fig(met_fig(frc, obs, "wind_ms", "Wind speed at Boeing Field (hover for direction)", "m/s", t0, "wind_ms"), "weather_wind", config=cfg_, start=t0)
+    show_fig(met_fig(frc, obs, "pressure_hpa", "Mean sea level pressure at Boeing Field", "hPa", t0, "pressure_hpa"), "weather_pressure", config=cfg_, start=t0)
+    show_fig(met_fig(frc, obs, "rain_mmh", "Rain at Boeing Field", "mm/h", t0, "rain3h_mm", bars=True, obs_rate=True), "weather_rain", config=cfg_, start=t0)
     rows = []
     for run, label in (("nowcast", "Nowcast"), ("forecast", "Forecast (elapsed part)")):
         f = frc.get(run, {})
@@ -457,6 +614,23 @@ def local(t, tz):
     return pd.Timestamp(t).tz_localize("UTC").tz_convert(tz).strftime("%a %b %d, %H:%M %Z")
 
 
+def pick_cycle(label: str, options: list, default: int, state: str):
+    """Cycle selectbox whose choice survives the UTC / Pacific switch (its labels change, so Streamlit may treat it
+    as a new widget): the chosen value is kept in session state and used as the starting index."""
+    cur = st.session_state.get(state)
+    v = st.selectbox(label, options, index=options.index(cur) if cur in options else default, format_func=cyc)
+    st.session_state[state] = v
+    return v
+
+
+def cyc(t) -> str:
+    """Cycle name in the selected time zone, keeping the model cycle hour: 'Sat Nov 28, 16:00 PST (00z)'."""
+    T = pd.Timestamp(str(t).replace(" UTC", ""))
+    if st.session_state.get("tzmode", "Pacific") == "Pacific":
+        return f"{T.tz_localize('UTC').tz_convert(TZ):%a %b %d, %H:%M %Z} ({T:%H}z)"
+    return f"{T:%a %b %d, %H:%M} UTC ({T:%H}z)"
+
+
 def wl_chart(ser, name, title, unit, t0, cfg):
     F = FT if unit == "ft" else 1.0
     corr = ser.get("hwc", {}).get(name, 0.0)
@@ -465,13 +639,15 @@ def wl_chart(ser, name, title, unit, t0, cfg):
     # observed solid in the back; nowcast and forecast dotted on top, so the overlap stays visible
     # the pump station has no gauge. Its neighbours: Seattle downstream (low tides drain to the bay level there) and USGS
     # 12113415 4.7 km upstream, above the river-km-11 rock outcrop that holds low tides up near 0 ft
-    obs_name, obs_label = (("Seattle_bay", "Observed at Seattle, downstream") if name == "SouthPark_PumpStation" else (name, "Observed"))
+    obs_name, obs_label = (("Seattle_bay", "Downstream gauge: NOAA Elliott Bay, Seattle (9447130)") if name == "SouthPark_PumpStation"
+                           else (name, "Observed"))
     if name == "SouthPark_PumpStation":
         up = observed_now(ser, "USGS_12113415", t0)
         if len(up):
-            fig.add_trace(go.Scatter(x=up.index, y=up.values * F, name="Observed at USGS 12113415, 4.7 km upstream (above the outcrop)",
-                                     mode="markers", marker=dict(color="#8e8e93", size=3, opacity=0.6, symbol="circle-open")))
-    for key, label, col, w in (("observed", obs_label, C["obs"], 0), ("catchup", "Nowcast (observed forcing)", C["an"], 2.0), ("forecast", "Forecast", C["fc"], 2.0)):
+            fig.add_trace(go.Scatter(x=up.index, y=up.values * F, name="Upstream gauge: USGS Duwamish at South Park (12113415)",
+                                     mode="markers", marker=dict(color="#009E73", size=3.5, opacity=0.75)))
+    obs_col = C["obs"]   # observed points black; at the pump station that is the NOAA Elliott Bay gauge, USGS upstream is green
+    for key, label, col, w in (("observed", obs_label, obs_col, 0), ("catchup", "Nowcast (observed forcing)", C["an"], 2.0), ("forecast", "Forecast", C["fc"], 2.0)):
         s = observed_now(ser, obs_name, t0) if key == "observed" else ts(ser.get(key, {}).get(name))
         if len(s):
             if key == "observed":
@@ -506,6 +682,7 @@ def wl_chart(ser, name, title, unit, t0, cfg):
         close = 0.07 * (top - low)          # labels closer than ~7% of the chart height would overlap
         # labels in the right margin, each at its level but pushed up to stay at least `gap` above the one below
         gap, prev = 0.075 * (top - low), -1e9
+        fig.update_layout(meta={"bands": [(lab, round(v * F, 3), shade.get(lab.replace("NWS ", ""), "#ff9d00")) for lab, v in bands]})
         for i, (lab, v) in enumerate(bands):
             hi = bands[i + 1][1] * F if i + 1 < len(bands) else top
             col = shade.get(lab.replace("NWS ", ""), "#ff9d00")
@@ -519,10 +696,11 @@ def wl_chart(ser, name, title, unit, t0, cfg):
     if last_obs is not None:   # where the observations currently end
         fig.add_annotation(x=last_obs, y=1.0, yref="paper", text=f"observed to {pd.Timestamp(last_obs).tz_localize('UTC').tz_convert(cfg['tz']):%a %H:%M %Z}",
                            showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=10, color="#6e6e73"))
-    fig.update_layout(title=dict(text=title, font=dict(size=15), x=0, xanchor="left", y=0.98, yanchor="top"), height=340,
-                      margin=dict(l=10, r=150 if bands else 20, t=78, b=10), paper_bgcolor="white",
-                      plot_bgcolor="white", hovermode="x unified", legend=dict(orientation="h", y=1.08, yanchor="bottom", x=0, font=dict(size=12)),
-                      yaxis=dict(title=f"{unit} NAVD88", gridcolor="#f2f2f7", zeroline=False), xaxis=XUTC,
+    # legend under the plot: it wraps on narrow screens and would otherwise run into the title
+    fig.update_layout(title=dict(text=title, font=dict(size=15), x=0, xanchor="left", y=0.97, yanchor="top"), height=400,
+                      margin=dict(l=60, r=150 if bands else 20, t=60, b=10), paper_bgcolor="white",
+                      plot_bgcolor="white", hovermode="x unified", legend=dict(orientation="h", y=-0.24, yanchor="top", x=0, font=dict(size=12)),
+                      yaxis=dict(title=dict(text=f"{unit} NAVD88", standoff=6), gridcolor="#f2f2f7", zeroline=False, automargin=True), xaxis=XUTC,
                       font=dict(family=FONT, color="#1d1d1f"))
     return fig
 
@@ -559,7 +737,7 @@ def gauge_map(g, domain, skill, aoi):
         v = None if v is None or pd.isna(v) else float(v)
         col.append(C["gray"] if v is None else C["green"] if v < 0.10 else C["orange"] if v < 0.25 else C["red"])
         txt.append(f"<b>{r.label}</b><br>{str(r.source).upper()} · {'NAVD88' if r.datum == 'navd88' else 'local datum' if r.scored else 'output point'}"
-                   + ("" if v is None else f"<br>RMSE {v * 100:.1f} cm (nowcast)"))
+                   + ("" if v is None else f"<br>RMSE {v * err_unit(unit)[1]:.1f} {err_unit(unit)[0]} (nowcast)"))
     fig = go.Figure()
     if domain:
         lon, lat = zip(*domain)
@@ -585,6 +763,7 @@ if not status:
     st.warning(f"No snapshot found at {URL or DIR}. The cluster publishes one every 5 minutes; try again shortly.")
     st.stop()
 cfg, recs, tz = status["config"], status["cycles"], status["config"]["tz"]
+TZ = tz
 F = lambda u: FT if u == "ft" else 1.0
 
 st.markdown("# SPU Flood Forecast System")
@@ -598,31 +777,46 @@ with c_sel:
 
     def _cyc_label(o):
         set_, t = o.split("/", 1)
-        return f"{pd.Timestamp(t):%a %b %d, %H}z · {local(t, tz)}" + ("  · baseline rerun" if set_ == "baseline" else "")
-    sel_full = st.selectbox("Cycle", _opts, format_func=_cyc_label) if _opts else None
+        return cyc(t) + ("  · baseline rerun" if set_ == "baseline" else "")
+    _cur = st.session_state.get("cycle_pick")
+    sel_full = st.selectbox("Cycle", _opts, index=_opts.index(_cur) if _cur in _opts else 0, format_func=_cyc_label) if _opts else None
+    st.session_state["cycle_pick"] = sel_full
     sel_set, sel = sel_full.split("/", 1) if sel_full else ("live", None)
     sel_set = RECORD.get(sel, "live")
 with c_ctl:
     # one row that wraps on a phone instead of stacking
     with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
         unit = st.radio("Units", ["ft", "m"], horizontal=True, label_visibility="collapsed")
-        _view = st.session_state.get("view") or "Overview"   # the view chosen on the previous run (selector is below)
-        auto = st.toggle("Auto-refresh", value=_view == "Forecast" and os.environ.get("SPU_NO_AUTO") != "1",
-                         key=f"auto_{_view}", help="Reload the data every 60 s (on by default on the Forecast view)")
+        st.radio("Time", ["Pacific", "UTC"], horizontal=True, label_visibility="collapsed", key="tzmode",
+                 help="Times on charts and tables: Pacific (PST/PDT) or UTC")
+        _view = st.session_state.get("main") or "Forecast"   # the tab chosen on the previous run (selector is below)
+        auto = st.toggle("Auto-refresh", value=False,
+                         key=f"auto_{_view}", help="Reload the data every 60 s (off by default)")
         # re-reads status.json for this viewer only (changed files follow from it); never the global cache
         st.button("Refresh now", on_click=lambda: st.session_state.update(nonce=st.session_state.get("nonce", 0) + 1))
-st.caption(f"Cycles at {', '.join(f'{h:02d}z' for h in cfg['hours'])} UTC · thresholds at USGS 12113415: minor {cfg['minor_m'] * FT:.2f} ft, "
-           f"major {cfg['major_m'] * FT:.2f} ft NAVD88 · snapshot {local(status['updated'], tz)}")
-view = st.segmented_control("View", ["Overview", "Forecast", "Analysis", "Compare", "Stations", "Jobs & logs", "About"], key="view", label_visibility="collapsed") or "Overview"
+st.caption(f"Cycles at {', '.join(f'{h:02d}z' for h in cfg['hours'])} UTC · thresholds at USGS 12113415: minor {cfg['minor_m'] * F(unit):.2f} {unit}, "
+           f"major {cfg['major_m'] * F(unit):.2f} {unit} NAVD88 · snapshot {local(status['updated'], tz)}")
+MAIN = {"Forecast": None, "Flood map": None, "Performance": ["Our forecast skill", "Compared with other forecasts"],
+        "System": ["Runs & logs", "Stations", "About"]}
+main = st.segmented_control("View", list(MAIN), key="main", label_visibility="collapsed") or "Forecast"
+sub = (st.segmented_control("Section", MAIN[main], key=f"sub_{main}", label_visibility="collapsed") or MAIN[main][0]) if MAIN[main] else None
+# which page sections to draw for the chosen tab
+views = {"Forecast": {"OverviewTiles", "Forecast"}, "Flood map": {"Report"}}.get(main) or {
+    "Our forecast skill": {"Analysis"}, "Compared with other forecasts": {"Compare"},
+    "Runs & logs": {"OverviewRuns", "Jobs & logs"}, "Stations": {"Stations"}, "About": {"About"}}[sub]
 
-if view == "Overview":
+if views & {"OverviewTiles", "OverviewRuns"}:
     if not recs:
         st.info("No cycles yet.")
     else:
-        latest = next((r for r in recs if r.get("has_products")), None)
+        latest, pk = None, None
+        for r_ in [r for r in recs if r.get("has_products")]:    # newest cycle with a daily-peaks table (collect may lag the products)
+            pk = fetch_csv(f"cycles/{pd.Timestamp(r_['t0']):%Y%m%dT%H}/peaks.csv")
+            if pk is not None and len(pk):
+                latest = r_
+                break
         u = unit
         if latest:
-            pk = fetch_csv(f"cycles/{pd.Timestamp(latest['t0']):%Y%m%dT%H}/peaks.csv")
             top = pk.loc[pk.south_park_m.idxmax()] if pk is not None and len(pk) else None
             tzab = pd.Timestamp(latest["t0"]).tz_localize("UTC").tz_convert(tz).strftime("%Z")   # peaks.csv is in local time
             vals = [("Latest forecast", f"{pd.Timestamp(latest['t0']):%b %d %Hz}", local(latest["t0"], tz)),
@@ -633,7 +827,8 @@ if view == "Overview":
         else:
             vals = [("Latest forecast", "running", "no products yet"), ("Peak at South Park", "—", ""), ("Flood class", "—", ""), ("Cycles", f"{len(recs)}", "")]
         # one wrapping grid: four across on a desktop, two across on a phone
-        st.markdown('<div class="tiles">' + "".join(f'<div class="card tile">{metric(k, v, s)}</div>' for k, v, s in vals) + '</div>', unsafe_allow_html=True)
+        if "OverviewTiles" in views:
+            st.markdown('<div class="tiles">' + "".join(f'<div class="card tile">{metric(k, v, s)}</div>' for k, v, s in vals) + '</div>', unsafe_allow_html=True)
         def cycle_card(r):
             row = r.get("row", {})
             sub = " · ".join(x for x in (f"STOFS {row['stofs_cycle']}" if row.get("stofs_cycle") else "", f"HRRR {row['hrrr_cycle']}" if row.get("hrrr_cycle") else "",
@@ -642,19 +837,20 @@ if view == "Overview":
             card(f'<div class="cycle-title">{pd.Timestamp(r["t0"]):%a %b %d, %H}z <span class="cycle-sub">· {local(r["t0"], tz)}</span></div>'
                  f'<div class="cycle-sub" style="margin-bottom:10px">{sub or "preparing…"}</div>{stepper(r)}')
 
-        # the newest cycle only, plus any older one still running; the rest folded away
-        active = lambda r: any(v.get("state") in ("RUNNING", "PENDING") for v in r["stages"].values())
-        show = [recs[0]] + [r for r in recs[1:] if active(r)]
-        st.markdown("## Latest cycle")
-        for r in show:
-            cycle_card(r)
-        older = [r for r in recs if r not in show]
-        if older:
-            with st.expander(f"Earlier cycles ({len(older)})"):
-                for r in older:
-                    cycle_card(r)
+        if "OverviewRuns" in views:
+            # the newest cycle only, plus any older one still running; the rest folded away
+            active = lambda r: any(v.get("state") in ("RUNNING", "PENDING") for v in r["stages"].values())
+            show = [recs[0]] + [r for r in recs[1:] if active(r)]
+            st.markdown("## Latest cycle")
+            for r in show:
+                cycle_card(r)
+            older = [r for r in recs if r not in show]
+            if older:
+                with st.expander(f"Earlier cycles ({len(older)})"):
+                    for r in older:
+                        cycle_card(r)
 
-if view == "Forecast":
+if "Forecast" in views:
     if sel:
         key = f"{pd.Timestamp(sel):%Y%m%dT%H}"
         r = next((x for x in recs if x["t0"] == sel), None) if sel_set == "live" else None
@@ -681,7 +877,7 @@ if view == "Forecast":
             if ser.get("forecast", {}).get(name) or ser.get("catchup", {}).get(name):
                 cc, cm_ = st.columns([3, 1], vertical_alignment="center")
                 with cc:
-                    st.plotly_chart(wl_chart(ser, name, title, unit, sel, cfg), width="stretch", config=dict(displaylogo=False))
+                    show_fig(wl_chart(ser, name, title, unit, sel, cfg), f"water_level_{name}_{sel}", start=sel)
                 with cm_:
                     if g_all is not None:
                         st.plotly_chart(station_map(g_all, dom, name), width="stretch", config=dict(displayModeBar=False, scrollZoom=False))
@@ -701,24 +897,48 @@ if view == "Forecast":
                 else:
                     cols = [c for c in ("label", "n", "bias_m", "rmse_m", "storm_peak_error_m", "rmse_anomaly_m", "r", "note") if c in sa]
                     st.dataframe(sa[cols].rename(columns={"label": "gauge"}), hide_index=True, width="stretch")
-            if st.toggle("Show the full report: 2 m flood map, forcing, skill by lead time", key=f"report_{key}"):
-                html = fetch_report(f"cycles/{key}/forecast_report.html")
-                if html:
-                    st.components.v1.html(html, height=1400, scrolling=True)
-                else:
-                    st.caption("The report could not be loaded; try again shortly.")
+            with st.container(border=True):
+                c_t, c_b = st.columns([3, 1], vertical_alignment="center")
+                c_t.markdown("**Full forecast report for this cycle:** 2 m flood map around the pump station, forcing, and gauge skill by lead time.")
+                c_b.button("Open the report", type="primary", use_container_width=True, key=f"open_report_{key}",
+                           on_click=lambda: st.session_state.update(main="Flood map"))
 
-if view == "Stations":
+if "Report" in views:
+    rec_ = next((r for r in recs if r["t0"] == sel), None) if sel else None
+    st.markdown(f"## Flood map · {cyc(sel)}" if sel else "## Flood map")
+    st.caption("Forecast maximum flood depth on 2 m terrain around the South Park pump station, over the whole forecast of this cycle. "
+               "Use the layer list next to the map to switch basemaps and layers. Pick another cycle in the Cycle list at the top.")
+    if not rec_ or not rec_.get("has_products"):
+        st.info("No report for this cycle: reports are kept for the newest cycles only, and a new cycle has its report about 30 minutes "
+                "after its forecast finishes.")
+    else:
+        key_ = f"{pd.Timestamp(sel):%Y%m%dT%H}"
+        with st.spinner("Loading the report…"):
+            html = fetch_report(f"cycles/{key_}/forecast_report.html")
+        if html:
+            st.download_button("Download the full report (HTML: map, charts, skill tables)", html.encode() if isinstance(html, str) else html,
+                               file_name=f"south_park_forecast_{key_}.html", mime="text/html", key=f"dl_report_{key_}")
+            page = html if isinstance(html, str) else html.decode("utf-8", errors="ignore")
+            # show the flood-map section only: every other section of the report is hidden
+            only_map = ("<style>.wrap > section { display: none !important; } .wrap > section:has(#map) { display: block !important; }"
+                        ".wrap > header .note { display: none; }</style>")
+            st.components.v1.html(page.replace("</head>", only_map + "</head>", 1), height=1150, scrolling=True)
+        else:
+            st.caption("The report could not be loaded; try again shortly.")
+
+if "Stations" in views:
     g = fetch_csv("gauges.csv")
     if g is not None:
         sa = fetch_csv(f"cycles/{pd.Timestamp(sel):%Y%m%dT%H}/skill_analysis.csv") if sel else None
         st.markdown("## Stations and gauges")
-        st.caption("Gauges coloured by nowcast RMSE of the selected cycle: green under 10 cm, orange 10–25 cm, red over 25 cm, grey not scored yet. "
+        eu, es = err_unit(unit)
+        st.caption(f"Gauges coloured by nowcast RMSE of the selected cycle: green under {0.10 * es:.0f} {eu}, orange {0.10 * es:.0f}–{0.25 * es:.0f} {eu}, "
+                   f"red over {0.25 * es:.0f} {eu}, grey not scored yet. "
                    "Small dots are output-only points around the pump station.")
         st.plotly_chart(gauge_map(g, fetch_json("domain.json"), sa, cfg.get("aoi")), width="stretch", config=dict(displaylogo=False))
         st.dataframe(g[g.scored.astype(str).str.lower() == "true"][["name", "label", "source", "datum"]], hide_index=True, width="stretch")
 
-if view == "Jobs & logs":
+if "Jobs & logs" in views:
     st.markdown("## Slurm queue")
     q = pd.DataFrame(status.get("queue", []))
     if len(q):
@@ -779,9 +999,9 @@ def analysis_tab():
     t0s = sorted(f"{pd.Timestamp(t):%Y-%m-%dT%H}" if set_ != "record" else t for t in sets[set_])
     lab = lambda t: f"{pd.Timestamp(t):%Y-%m-%d %H}:00 UTC"
     with c2:
-        t_from = st.selectbox("From cycle", t0s, index=max(0, len(t0s) - 28), format_func=lab)
+        t_from = pick_cycle("From cycle", t0s, max(0, len(t0s) - 28), "an_from")
     with c3:
-        t_to = st.selectbox("To cycle", t0s, index=len(t0s) - 1, format_func=lab)
+        t_to = pick_cycle("To cycle", t0s, len(t0s) - 1, "an_to")
     c4, c5, c6, c7 = st.columns([1.2, 1.6, 1.0, 1.6])
     with c4:
         var_lab = st.selectbox("Variable", list(AN_VARS))
@@ -811,7 +1031,7 @@ def analysis_tab():
                 obs = obs / 3.0                       # 3-h totals -> mean rate
             elif len(obs):
                 obs = obs.resample("1h").first() if var == "wind_dir" else obs.resample("1h").mean()
-    unit, scale = {"wl": ("cm", 100.0), "wind_ms": ("m/s", 1.0), "wind_dir": ("°", 1.0), "pressure_hpa": ("hPa", 1.0), "rain_mmh": ("mm/h", 1.0)}[var]
+    unit, scale = {"wl": err_unit(unit_), "wind_ms": ("m/s", 1.0), "wind_dir": ("°", 1.0), "pressure_hpa": ("hPa", 1.0), "rain_mmh": ("mm/h", 1.0)}[var]
     rows, pairs, windows = [], [], []
     _keys = [(RECORD.get(t0, "live") if set_ == "record" else set_, f"{pd.Timestamp(t0):%Y%m%dT%H}") for t0 in sel]   # archive files are <YYYYMMDDTHH>.json
     with st.spinner(f"Loading {len(sel)} cycles…"):
@@ -862,8 +1082,8 @@ def analysis_tab():
     st.markdown(f"**{stn_lab} · {var_lab} · {run_.lower()}{'' if run_ == 'Nowcast' else f', lead {lead[0]}–{lead[1]} h'} · {len(good)} of {len(df)} cycles scored**")
     tiles = [("Cycles scored", f"{len(good)} / {len(df)}", "≥50% of the elapsed forecast observed"),
              (f"MAE, mean", f"{good.mae.mean():.1f} {unit}", f"median {good.mae.median():.1f} {unit}"),
-             ("Best cycle", f"{good.mae.min():.1f} {unit}", good.loc[good.mae.idxmin(), "cycle"]),
-             ("Worst cycle", f"{good.mae.max():.1f} {unit}", good.loc[good.mae.idxmax(), "cycle"])]
+             ("Best cycle", f"{good.mae.min():.1f} {unit}", cyc(good.loc[good.mae.idxmin(), "cycle"])),
+             ("Worst cycle", f"{good.mae.max():.1f} {unit}", cyc(good.loc[good.mae.idxmax(), "cycle"]))]
     if "r2" in good:
         tiles.append(("R², mean", f"{good.r2.mean():.3f}", f"median {good.r2.median():.3f}"))
     if "within_3in" in good:
@@ -883,7 +1103,7 @@ def analysis_tab():
         f.update_layout(title=dict(text=f"{t} by forecast cycle", font=dict(size=13)), height=260, margin=dict(l=10, r=10, t=40, b=10),
                         paper_bgcolor="white", plot_bgcolor="white", xaxis=dict(gridcolor="#f2f2f7"), yaxis=dict(gridcolor="#f2f2f7"), font=dict(family=FONT))
         with c:
-            st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
+            show_fig(f, f"by_cycle_{k}", table=False)
     # time series: observations and each cycle's forecast over the chosen lead window
     if windows:
         st.markdown("**Time series: observed and each cycle's forecast over the selected lead window**")
@@ -905,9 +1125,9 @@ def analysis_tab():
             # one hue, light (oldest) to dark (newest): vermillion ramp
             frac = 0.25 + 0.75 * (i / max(1, n - 1))
             col = f"rgba(213, 94, 0, {frac:.2f})"
-            f.add_trace(go.Scatter(x=w.index, y=w.values * sc_, name=lab(t0), mode="markers" if var == "wind_dir" else "lines",
+            f.add_trace(go.Scatter(x=w.index, y=w.values * sc_, name=cyc(t0), mode="markers" if var == "wind_dir" else "lines",
                                    line=dict(color=col, width=1.4), marker=dict(color=col, size=3),
-                                   showlegend=False, hovertemplate=f"cycle {lab(t0)}<br>%{{x|%b %d %H:%M}} UTC: %{{y:.2f}} {ax_unit}<extra></extra>"))
+                                   showlegend=False, hovertemplate=f"cycle {cyc(t0)}<br>%{{x|%b %d %H:%M}} UTC: %{{y:.2f}} {ax_unit}<extra></extra>"))
         f.add_trace(go.Scatter(x=[None], y=[None], mode="lines", line=dict(color="rgba(213, 94, 0, 0.9)", width=2),
                                name=f"Forecasts, {n} cycles (darker = newer), lead {lead[0]}–{lead[1]} h" if run_ == "Forecast" else f"Nowcasts, {n} cycles"))
         if obs_trace is not None:   # observations on top of the forecast lines
@@ -918,7 +1138,7 @@ def analysis_tab():
         f.update_layout(height=380, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="closest",
                         legend=dict(orientation="h", y=1.08, x=0, font=dict(size=12)), xaxis=XUTC,
                         yaxis=dict(title=ax_unit, gridcolor="#f2f2f7"), font=dict(family=FONT, color="#1d1d1f"))
-        st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
+        show_fig(f, "analysis_timeseries", start=sel[0])
     # scatter of all pairs
     allp = pd.concat(pairs) if pairs else pd.DataFrame(columns=["model", "obs"])
     allp = allp.dropna()
@@ -944,6 +1164,8 @@ def analysis_tab():
         if "within_3in" in show:
             show["within_3in"] = (show.within_3in * 100).round(0).astype(int).astype(str) + "%"
         ren = {"mae": f"MAE {unit}", "bias": f"bias {unit}", "rmse": f"RMSE {unit}", "r2": "R²", "within_3in": "within ±3 in", "n": "matched values"}
+        if "cycle" in show:
+            show["cycle"] = show.cycle.map(cyc)
         st.dataframe(show.iloc[::-1].rename(columns=ren).round(3), hide_index=True, width="stretch", height=430)
         step = "15-minute" if var == "wl" else ("3-hour" if var == "rain_mmh" else "hourly")
         st.caption(f"A matched value is one {step} {'forecast' if run_ == 'Forecast' else 'nowcast'} value and the observation at the same time "
@@ -951,11 +1173,11 @@ def analysis_tab():
                    "All errors are model minus observed.")
         gaps = good[good.coverage < 0.9]
         if len(gaps):
-            st.caption("Observations incomplete (under 90% of the elapsed forecast) for: " + ", ".join(gaps.cycle) + ".")
+            st.caption("Observations incomplete (under 90% of the elapsed forecast) for: " + ", ".join(cyc(c) for c in gaps.cycle) + ".")
 
 
 
-if view == "Analysis":
+if "Analysis" in views:
     unit_ = unit
     analysis_tab()
 
@@ -986,6 +1208,7 @@ def compare_tab():
     ext = {k: sorted(v) for k, v in idx["cycles"].items() if v}
     name = lambda k: meta.get(k, {}).get("label", k)
     sc, ax = (FT, "ft NAVD88") if unit == "ft" else (1.0, "m NAVD88")
+    eu, es = err_unit(unit)
     now = pd.Timestamp.utcnow().tz_localize(None)
     st.markdown("## Other forecasts at Seattle")
     st.caption("Public water-level forecasts from other systems at the Seattle tide gauge (NOAA 9447130), against ours and the gauge. "
@@ -994,8 +1217,7 @@ def compare_tab():
     ours = sorted(RECORD)
     c1, c2 = st.columns([2, 3])
     with c1:
-        t_sel = st.selectbox("Our cycle", ours[::-1], key="cmp_cycle",
-                             format_func=lambda t: f"{pd.Timestamp(t):%a %b %d, %H}z · {local(t, tz)}")
+        t_sel = pick_cycle("Our cycle", ours[::-1], 0, "cmp_cycle_v")
     with c2:
         pick = st.multiselect("Providers", list(ext), default=list(ext), format_func=name, key="cmp_src")
     if not t_sel:
@@ -1043,21 +1265,21 @@ def compare_tab():
     f.update_layout(height=460, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
                     legend=dict(orientation="h", y=-0.12, x=0, font=dict(size=12)), xaxis=XUTC,
                     yaxis=dict(title=ax, gridcolor="#f2f2f7"), font=dict(family=FONT, color="#1d1d1f"))
-    st.plotly_chart(f, width="stretch", config=dict(displaylogo=False))
+    show_fig(f, f"compare_seattle_{t_sel}", start=T)
 
     # skill over recent cycles, every provider scored on its own cycles and leads
-    st.markdown("**Skill at Seattle, accumulated over a range of cycles**")
+    st.markdown("**How accurate each forecast has been at Seattle, by how far ahead it was predicting**")
     # cycle range: every system's cycles issued from the From cycle up to 6 h after the To cycle (providers run at other hours)
     t_all = sorted(set(ours) | {f"{pd.to_datetime(t, format='%Y%m%dT%H'):%Y-%m-%dT%H}" for k in pick for t in ext.get(k, [])})
     if not t_all:
         return
-    fmt = lambda t: f"{pd.Timestamp(t):%a %b %d, %H}z"
+    fmt = cyc
     week = [t for t in t_all if pd.Timestamp(t) >= now - pd.Timedelta("7D")] or t_all
     r1, r2 = st.columns(2)
     with r1:
-        c_from = st.selectbox("From cycle", t_all, index=t_all.index(week[0]), format_func=fmt, key="cmp_from")
+        c_from = pick_cycle("From cycle", t_all, t_all.index(week[0]), "cmp_from_v")
     with r2:
-        c_to = st.selectbox("To cycle", t_all[::-1], index=0, format_func=fmt, key="cmp_to")
+        c_to = pick_cycle("To cycle", t_all[::-1], 0, "cmp_to_v")
     t_from, t_to = pd.Timestamp(c_from), pd.Timestamp(c_to) + pd.Timedelta("6h")
     if t_from >= t_to:
         st.warning("The From cycle is after the To cycle.")
@@ -1093,47 +1315,79 @@ def compare_tab():
         row = {"Forecast": lab_, "Cycles": int(e.cycle.nunique())}
         for lo, hi in LEADS:
             x = e[(e.lead >= lo) & (e.lead < hi)].err
-            row[f"MAE {lo}–{hi} h"] = round(x.abs().mean() * 100, 1) if len(x) >= 20 else None
+            row[f"MAE {lo}–{hi} h ({eu})"] = round(x.abs().mean() * es, 1) if len(x) >= 20 else None
         x = e[e.lead < 48].err
-        row["Bias 0–48 h"] = round(x.mean() * 100, 1) if len(x) else None
-        row["RMSE 0–48 h"] = round(float((x ** 2).mean() ** 0.5) * 100, 1) if len(x) else None
+        row[f"Bias 0–48 h ({eu})"] = round(x.mean() * es, 1) if len(x) else None
+        row[f"RMSE 0–48 h ({eu})"] = round(float((x ** 2).mean() ** 0.5) * es, 1) if len(x) else None
         row["Within ±3 in, 0–48 h (%)"] = round((x.abs() <= TOL_M).mean() * 100) if len(x) else None
         rows.append(row)
-        g = e.assign(b=(e.lead // 6) * 6).groupby("b").err
-        curve.append((k, lab_, g.apply(lambda v: v.abs().mean() * 100), g.apply(lambda v: (v.abs() <= TOL_M).mean() * 100), g.size()))
+        eb = e.assign(b=(e.lead // 6) * 6).groupby("b")
+        g = eb.err
+        curve.append((k, lab_, g.apply(lambda v: v.abs().mean() * es), g.apply(lambda v: (v.abs() <= TOL_M).mean() * 100), g.size(),
+                      eb.cycle.nunique()))
     if not rows:
         st.info("No cycles with observations in this window yet.")
         return
-    hit_view = st.radio("Chart", ["Within ±3 in (%)", "Mean absolute error (cm)"], horizontal=True, key="cmp_metric",
+    hit_view = st.radio("Chart", ["Within ±3 in (%)", f"Mean absolute error ({eu})"], horizontal=True, key="cmp_metric",
                         label_visibility="collapsed") == "Within ±3 in (%)"
+    st.caption("**How to read this chart.** Each point pools every forecast issued between the From and To cycles above. For each forecast we "
+               "take the water levels it predicted for one 6-hour slice of time after it was issued (0–6 h ahead, 6–12 h ahead, and so on) "
+               "and compare each 15-minute value with what the Seattle tide gauge measured. "
+               + ("A point at 24–30 h of 45% means that 45% of all the values predicted 24 to 30 hours ahead were within ±3 inches of the "
+                  "gauge. Higher is better; the dashed line is SPU's target of 80%. "
+                  if hit_view else
+                  f"A point at 24–30 h of 4 {eu} means that values predicted 24 to 30 hours ahead were off by 4 {eu} on average. "
+                  "Lower is better. ")
+               + "It is not an average over the whole forecast. Only times that have already been measured are counted, so the right-hand "
+                 "points rest on fewer, older forecasts; hover a point to see how many values and forecasts it uses.")
     f2 = go.Figure()
-    for k, lab_, mae, hit, n in curve:
-        y = (hit if hit_view else mae)[n >= 10]
+    for k, lab_, mae, hit, n, nc in curve:
+        keep = n >= 10
+        y = (hit if hit_view else mae)[keep]
         col, dash = (C["fc"], "solid") if k == "ours" else EXT_STYLE.get(k, ("#8e8e93", "solid"))
+        what = "within ±3 in" if hit_view else "average error"
+        unit_txt = "%" if hit_view else " " + eu
         f2.add_trace(go.Scatter(x=y.index + 3, y=y.values, name=lab_, mode="lines+markers",
+                                customdata=np.column_stack([y.index, y.index + 6, n[keep].values, nc[keep].values]),
                                 line=dict(color=col, width=2.6 if k == "ours" else 1.6, dash=dash), marker=dict(size=8 if k == "ours" else 6),
-                                hovertemplate=f"lead %{{x:.0f}} h: %{{y:.{0 if hit_view else 1}f}}{'%' if hit_view else ' cm'}<extra>{lab_}</extra>"))
+                                hovertemplate=(f"<b>{lab_}</b><br>predicting %{{customdata[0]:.0f}}–%{{customdata[1]:.0f}} h ahead: "
+                                               f"%{{y:.{0 if hit_view else 1}f}}{unit_txt} {what}<br>"
+                                               "from %{customdata[2]:,.0f} values in %{customdata[3]:.0f} forecasts<extra></extra>")))
     if hit_view:
         f2.add_hline(y=TOL_HIT * 100, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text=f"SPU target: {TOL_HIT:.0%} within ±3 in",
                      annotation_position="bottom left")
     else:
-        f2.add_hline(y=TOL_M * 100, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text="±3 in (7.6 cm)", annotation_position="top left")
-    f2.update_layout(height=340, margin=dict(l=10, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="closest",
+        f2.add_hline(y=TOL_M * es, line=dict(color="#8e8e93", width=1, dash="dash"), annotation_text="±3 in" + ("" if eu == "in" else " (7.6 cm)"),
+                     annotation_position="top left")
+    f2.update_layout(height=360, margin=dict(l=70, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="closest",
                      legend=dict(orientation="h", y=-0.2, x=0, font=dict(size=12)),
-                     xaxis=dict(title="forecast lead (h), 6-h bins", gridcolor="#f2f2f7", range=[0, 120]),
-                     yaxis=dict(title="values within ±3 in (%)" if hit_view else "mean absolute error (cm)", gridcolor="#f2f2f7",
+                     xaxis=dict(title="how far ahead the forecast was predicting (hours after it was issued, 6-hour steps)", gridcolor="#f2f2f7", range=[0, 120]),
+                     yaxis=dict(title=dict(text="% of predicted values within ±3 in" if hit_view else f"average error ({eu})", standoff=8), automargin=True, gridcolor="#f2f2f7",
                                 rangemode="tozero", range=[0, 100] if hit_view else None),
                      font=dict(family=FONT, color="#1d1d1f"))
     st.plotly_chart(f2, width="stretch", config=dict(displaylogo=False))
-    tab = pd.DataFrame(rows).sort_values("MAE 0–24 h", na_position="last")
+    tab = pd.DataFrame(rows).sort_values(f"MAE 0–24 h ({eu})", na_position="last")
     num = [c for c in tab if c not in ("Forecast", "Cycles")]
     tab[num] = tab[num].apply(pd.to_numeric, errors="coerce")   # numeric for sorting; blanks shown as a dash
     st.dataframe(tab.style.format("{:.1f}", subset=num, na_rep="–").format("{:.0f}", subset=[c for c in num if c.startswith("Within")], na_rep="–"),
                  hide_index=True, width="stretch")
-    st.caption(f"Errors are model minus observed, in cm, at 15-min steps where the gauge has data, counted from each cycle's own issue time; "
-               f"accumulated over the cycles issued from {t_from:%b %d %H}z to {t_to - pd.Timedelta('1min'):%b %d %H}:59z UTC (Cycles column: how many per system). Lead windows with fewer than 20 matched values are left blank. "
+    st.caption(f"Errors are model minus observed, in {eu}, at 15-min steps where the gauge has data, counted from each cycle's own issue time; "
+               f"accumulated over the cycles issued from {cyc(t_from)} to 6 h after {cyc(c_to)} (Cycles column: how many per system). Lead windows with fewer than 20 matched values are left blank. "
                "Providers run at different hours, and our first hours start from a nowcast that follows the observed tide, so the "
                "shortest leads are not strictly like for like.")
+    with st.expander("Archive coverage: every cycle of every provider is kept for long-term comparison"):
+        cov = []
+        for k, ts_ in ext.items():
+            t = pd.to_datetime(pd.Series(ts_), format="%Y%m%dT%H")
+            hrs = meta.get(k, {}).get("hours", [])
+            exp = [x for x in pd.date_range(t.min(), t.max(), freq="1h") if x.hour in hrs]
+            gaps = sorted(set(exp) - set(t))
+            cov.append({"Forecast": name(k), "First cycle": cyc(t.min()), "Latest cycle": cyc(t.max()), "Cycles": len(t),
+                        "Missing": len(gaps), "Days": round((t.max() - t.min()) / pd.Timedelta("1D") + 1)})
+        st.dataframe(pd.DataFrame(cov), hide_index=True, width="stretch")
+        st.caption("Missing = cycles the provider runs that are not in the archive between the first and latest cycle. SSCOFS, STOFS-2D, "
+                   "STOFS-3D and NWM gaps of up to a week are refilled automatically from their long-term archives; P-ETSS and CIOPS "
+                   "are available for about two days only, so their gaps are permanent.")
     with st.expander("About these forecasts and their datums"):
         for k in ext:
             m_ = meta.get(k, {})
@@ -1145,10 +1399,10 @@ def compare_tab():
                     "differ from tidesandcurrents.noaa.gov.")
 
 
-if view == "Compare":
+if "Compare" in views:
     compare_tab()
 
-if view == "About":
+if "About" in views:
     st.markdown("## What this is")
     st.markdown("A compound-flood forecast for South Park on the Duwamish River in Seattle, run for Seattle Public Utilities by The Water Institute. "
                 "The model is SFINCS, a fast hydrodynamic model of the lower Duwamish and Green River from Elliott Bay to Auburn, on cells of 12.5 to 50 m "
@@ -1163,10 +1417,10 @@ if view == "About":
         card('<div class="k" style="color:#c85a17;font-weight:600">FORECAST</div><div style="margin-top:6px">The model run <b>7 days ahead</b> from the end state of the nowcast, driven by forecasts: '
              'NOAA STOFS ocean levels (tide plus surge, corrected against the gauges), the Northwest River Forecast Center flow for the Green River, rain-based estimates for the Black River, '
              'and HRRR (first 48 h) then GFS weather: wind, pressure and rain. In the charts it is the <span style="color:#ff9f0a;font-weight:600">orange</span> line, starting at the cycle time. '
-             f'The South Park forecast includes a {cfg.get("hwc_m", 0.0) * 100:+.1f} cm high-water correction from the model calibration.</div>')
+             f'The South Park forecast includes a {cfg.get("hwc_m", 0.0) * err_unit(unit)[1]:+.{2 if unit == "ft" else 1}f} {err_unit(unit)[0]} high-water correction from the model calibration.</div>')
     st.markdown("## A forecast cycle")
     st.markdown("Cycles are named after the NOAA model cycle time they use, 00z and 12z (UTC). NOAA posts the ocean forecast about 5 to 6 hours after that time, so the "
-                "cycle then runs in four stages, shown on the Overview: **Preprocessing** (download all inputs, build the two runs), **Nowcast** (10 min, or up to an hour after a cold start), "
+                "cycle then runs in four stages, shown under System › Runs & logs: **Preprocessing** (download all inputs, build the two runs), **Nowcast** (10 min, or up to an hour after a cold start), "
                 "**Forecast** (3 to 4 hours), **Products** (gauge skill, 2 m flood map, report). Each cycle's nowcast continues from the previous one, so the model state carries forward "
                 "from cycle to cycle. Products for the 00z cycle are ready around 10 to 11 UTC (2 to 3 am Pacific); for 12z around 10 to 11 pm UTC.")
     st.markdown("## Reading the charts")
@@ -1176,7 +1430,7 @@ if view == "About":
                 "The 2 m flood map in each cycle's report shows where the forecast maximum water level stands above the ground around the pump station: blue from the river and bay, green where rain ponds higher than the river could reach.")
     st.markdown("## Where the numbers come from")
     st.markdown("Ocean: NOAA STOFS-2D-Global and CO-OPS gauges 9447130 (Seattle), 9446484 (Tacoma). Rivers: NWS/NWRFC forecast point AUBW1 (Green River near Auburn), USGS 12113344 (Kent), "
-                "12113346 (Springbrook Creek), King County gauges 03G, 03u, 03V. Weather: NOAA HRRR and GFS. Skill: 26 USGS, NOAA and King County gauges inside the model domain (Stations tab). "
+                "12113346 (Springbrook Creek), King County gauges 03G, 03u, 03V. Weather: NOAA HRRR and GFS. Skill: 26 USGS, NOAA and King County gauges inside the model domain (System › Stations). "
                 "The system runs on The Water Institute's Rougarou cluster; this page reads a snapshot it publishes every 5 minutes, so it is 5 to 10 minutes behind.")
     st.caption("Experimental guidance, not an official flood warning. For warnings see the National Weather Service Seattle office.")
 
