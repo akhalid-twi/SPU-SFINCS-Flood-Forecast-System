@@ -766,7 +766,61 @@ cfg, recs, tz = status["config"], status["cycles"], status["config"]["tz"]
 TZ = tz
 F = lambda u: FT if u == "ft" else 1.0
 
-st.markdown("# SPU Flood Forecast System")
+def clock_panel(recs: list) -> None:
+    """Live clocks (Pacific, Eastern, UTC) and when the next forecast is expected: the next cycle (latest collected
+    cycle + 6 h) plus the usual time from cycle to finished forecast (median of the last ten collected cycles).
+    Runs in the browser, so it ticks every second without reloading the page."""
+    done = []
+    for r in recs:
+        c = (r.get("row") or {}).get("collected") or ""
+        try:
+            done.append((pd.Timestamp(r["t0"]), pd.Timestamp(c)))
+        except Exception:
+            continue
+    done.sort()
+    if done:
+        lag = pd.Series([b - a for a, b in done[-10:]]).median()
+        last_t0, last_at = done[-1]
+        nxt = last_t0 + pd.Timedelta(hours=6) + lag
+        ms = lambda t: int(pd.Timestamp(t).tz_localize("UTC").timestamp() * 1000)
+        info = {"last": ms(last_at), "next": ms(nxt)}
+    else:
+        info = {"last": None, "next": None}
+    st.components.v1.html("""
+<div id="clk" style="padding-top:18px;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:#1f2328;text-align:right;line-height:1.35">
+ <div style="display:flex;gap:18px;justify-content:flex-end">
+  <div><div id="c_pt" style="font-size:20px;font-weight:600"></div></div>
+  <div><div id="c_et" style="font-size:20px;font-weight:600"></div></div>
+  <div><div id="c_ut" style="font-size:20px;font-weight:600"></div></div>
+ </div>
+ <div id="c_nx" style="font-size:12.5px;color:#4f52b2;margin-top:4px"></div>
+ <div id="c_ls" style="font-size:11.5px;color:#6b7177"></div>
+</div>
+<script>
+const I=""" + json.dumps(info) + """;
+const f=(z,o)=>new Intl.DateTimeFormat('en-US',Object.assign({timeZone:z},o));
+const hm=z=>f(z,{hour:'numeric',minute:'2-digit',second:'2-digit',hour12:z!=='UTC',timeZoneName:'short'}).format(new Date());
+const dt=(ms)=>f('America/Los_Angeles',{weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'}).format(new Date(ms));
+const tm=(ms)=>f('America/Los_Angeles',{hour:'numeric',minute:'2-digit',timeZoneName:'short'}).format(new Date(ms));
+function tick(){
+ document.getElementById('c_pt').textContent=hm('America/Los_Angeles');
+ document.getElementById('c_et').textContent=hm('America/New_York');
+ document.getElementById('c_ut').textContent=hm('UTC');
+ if(I.next){const d=I.next-Date.now();
+  let t;if(d>0){const h=Math.floor(d/36e5),m=Math.floor(d%36e5/6e4);t='Next forecast in '+(h?h+' h ':'')+m+' min (about '+tm(I.next)+')'}
+  else t='Next forecast due now (expected '+tm(I.next)+'); press Refresh now to load it';
+  document.getElementById('c_nx').textContent=t;
+  document.getElementById('c_ls').textContent='Latest forecast issued '+dt(I.last);}
+}
+tick();setInterval(tick,1000);
+</script>""", height=112)
+
+
+c_ttl, c_clk = st.columns([3, 2], vertical_alignment="bottom")
+with c_ttl:
+    st.markdown("# SPU Flood Forecast System")
+with c_clk:
+    clock_panel(recs)
 st.markdown(f'<div class="cycle-sub">South Park, Duwamish River, Seattle · SFINCS compound flood model · data as of {local(status["updated"], tz)}</div>', unsafe_allow_html=True)
 # controls in a row under the title (no sidebar)
 c_sel, c_ctl = st.columns([3.2, 3.5], vertical_alignment="bottom")
@@ -939,6 +993,42 @@ if "Stations" in views:
         st.dataframe(g[g.scored.astype(str).str.lower() == "true"][["name", "label", "source", "datum"]], hide_index=True, width="stretch")
 
 if "Jobs & logs" in views:
+    st.markdown("## Ocean boundary corrections")
+    bnd = fetch_json("archive/boundary.json") or {}
+    pts = {}
+    for set_, cyc_ in bnd.items():
+        for t0, stns in cyc_.items():
+            if RECORD.get(f"{pd.to_datetime(t0, format='%Y%m%dT%H'):%Y-%m-%dT%H}", set_) != set_:
+                continue                                       # the same cycle from the set the record shows
+            for sid, v in stns.items():
+                pts.setdefault(sid, []).append((pd.to_datetime(t0, format="%Y%m%dT%H"), v.get("stofs_correction_m"), v.get("residual")))
+    if not pts:
+        st.caption("Appears once the publisher has run with the boundary-correction tracking.")
+    else:
+        eu, es = err_unit(unit)
+        fb = go.Figure()
+        names = {"EBSW1": "Seattle", "TCNW1": "Tacoma"}
+        for sid, col in (("EBSW1", "#0072B2"), ("TCNW1", "#56B4E9")):
+            d = pd.DataFrame(sorted(pts.get(sid, [])), columns=["t", "stofs", "ours"]).set_index("t")
+            if d.empty:
+                continue
+            for k, lab, dash, w in (("stofs", "STOFS correction (5-day observed bias)", "solid", 2.2), ("ours", "our start-up correction (24 h)", "dot", 1.6)):
+                x = d[k].dropna()
+                if len(x):
+                    fb.add_trace(go.Scatter(x=x.index, y=x.values * es, name=f"{names.get(sid, sid)}: {lab}", mode="lines+markers",
+                                            line=dict(color=col, width=w, dash=dash), marker=dict(size=5),
+                                            hovertemplate=f"%{{y:+.1f}} {eu}<extra>{names.get(sid, sid)}: {lab}</extra>"))
+        fb.add_hline(y=0, line=dict(color="#8e8e93", width=1))
+        fb.update_layout(height=340, margin=dict(l=60, r=20, t=10, b=10), paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
+                         legend=dict(orientation="h", y=-0.2, x=0, font=dict(size=12)), xaxis=dict(gridcolor="#f2f2f7", title="forecast cycle"),
+                         yaxis=dict(title=f"correction added ({eu})", gridcolor="#f2f2f7"), font=dict(family=FONT, color="#1d1d1f"))
+        show_fig(fb, "boundary_corrections")
+        st.caption("What is added to the ocean boundary at the Seattle and Tacoma tide gauges in each forecast cycle. STOFS correction: "
+                   "NOAA's own adjustment, observed minus its last 5 days of nowcast, held over the whole forecast (STOFS corrected "
+                   "minus uncorrected files). It absorbs slow ocean signals the model does not simulate, such as El Niño and seasonal "
+                   "sea level, but lags them by days. Our start-up correction: observed minus the corrected boundary over the last "
+                   "24 h, fading out over the forecast (48 h e-folding). Positive means the forecast was raised.")
+
     st.markdown("## Slurm queue")
     q = pd.DataFrame(status.get("queue", []))
     if len(q):
