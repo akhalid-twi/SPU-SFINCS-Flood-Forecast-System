@@ -396,9 +396,13 @@ def live_obs(name: str, t0: str, t1: str) -> pd.Series:
         if src[0] == "coops":
             parts = []
             for s0 in pd.date_range(a, b, freq="30D"):            # CO-OPS serves 6-min data 31 days at a time
-                d = requests.get("https://api.tidesandcurrents.noaa.gov/api/prod/datagetter", timeout=30, params=dict(
-                    product="water_level", datum="NAVD", units="metric", time_zone="gmt", format="json", application="spu_flood_dashboard",
-                    station=src[1], begin_date=f"{s0:%Y%m%d %H:%M}", end_date=f"{min(s0 + pd.Timedelta('30D'), b):%Y%m%d %H:%M}")).json()
+                e0 = min(s0 + pd.Timedelta("30D"), b)
+                base = dict(product="water_level", datum="NAVD", units="metric", time_zone="gmt", format="json", application="spu_flood_dashboard",
+                            station=src[1], begin_date=f"{s0:%Y%m%d %H:%M}")
+                d = requests.get("https://api.tidesandcurrents.noaa.gov/api/prod/datagetter", timeout=30, params={**base, "end_date": f"{e0:%Y%m%d %H:%M}"}).json()
+                if "data" not in d:   # CO-OPS sometimes rejects begin/end queries while begin_date + range (hours) works
+                    d = requests.get("https://api.tidesandcurrents.noaa.gov/api/prod/datagetter", timeout=30,
+                                     params={**base, "range": max(1, int(np.ceil((e0 - s0) / pd.Timedelta(hours=1))))}).json()
                 parts.append(pd.Series({pd.Timestamp(r["t"]): float(r["v"]) for r in d.get("data", []) if r.get("v") not in ("", None)}, dtype=float))
             out = pd.concat(parts) if parts else pd.Series(dtype=float)
             return out[~out.index.duplicated()].sort_index()
