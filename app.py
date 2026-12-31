@@ -610,6 +610,48 @@ def metric(k, v, s=""):
     return f'<div><div class="k">{k}</div><div class="v">{v}</div><div class="s">{s}</div></div>'
 
 
+def flood_cards(ser: dict, cfg: dict, t0, issued=None) -> str | None:
+    """Seven day cards (local days from the issue time) for the pump station, as in the alert email: each coloured by
+    the highest flood level still to come that day, with the hours above that level and the day's highest water.
+    Forecast at the pump station with the high-water correction, like the email. None if there is no forecast."""
+    pts = (ser.get("forecast") or {}).get("SouthPark_PumpStation") or (ser.get("forecast") or {}).get("USGS_12113415")
+    if not pts:
+        return None
+    tz = cfg.get("tz", "America/Los_Angeles")
+    s = ts(pts) + float((ser.get("hwc") or {}).get("USGS_12113415", cfg.get("hwc_m", 0.0)) or 0.0)
+    s.index = s.index.tz_localize("UTC").tz_convert(tz).tz_localize(None)
+    now = pd.Timestamp(issued if issued is not None else pd.Timestamp.now("UTC")).tz_convert(tz).tz_localize(None)
+    now = max(now, pd.Timestamp(t0).tz_localize("UTC").tz_convert(tz).tz_localize(None))
+    s = s[s.index >= now]
+    if s.empty:
+        return None
+    lv = [("Minor", cfg["minor_m"], C["minor"])] + ([("Street", cfg["street_ft"] / FT, "#8e24aa")] if cfg.get("street_ft") else []) + [("Major", cfg["major_m"], C["major"])]
+    lv.sort(key=lambda x: x[1])
+    hm = lambda t: f"{t.hour % 12 or 12}:{t.minute:02d} {'am' if t.hour < 12 else 'pm'}"
+    d0 = now.normalize()
+    out = []
+    for c in range(7):
+        d = d0 + pd.Timedelta(days=c)
+        w = s[(s.index >= d) & (s.index < d + pd.Timedelta(days=1))]
+        hit = [x for x in lv if len(w) and w.max() >= x[1]]
+        if hit:
+            name, v, col = hit[-1]
+            ab = w[w >= v].index
+            when = (f"until {hm(ab[-1])}" if ab[0] <= now + pd.Timedelta(minutes=20) else f"{hm(ab[0])}–{hm(ab[-1])}")
+            body = (f'<div style="font-weight:700;font-size:13px;margin-top:8px">{name} flood</div>'
+                    f'<div style="font-size:12px;margin-top:4px">{when}</div>')
+            bg, ink, sub = col, "#fff", "#ffffffcc"
+        else:
+            body = '<div style="font-size:12.5px;margin-top:14px">No flooding</div>'
+            bg, ink, sub = "#f3f4f6", "#1f2328", "#6b7177"
+        high = f'<div style="font-size:11.5px;color:{sub};margin-top:8px">high {w.max() * FT:.1f} ft</div>' if len(w) else ""
+        out.append(f'<div style="flex:1;min-width:92px;background:{bg};color:{ink};border-radius:10px;padding:10px 6px;text-align:center">'
+                   f'<div style="font-weight:700;font-size:14px">{d:%a} {d.day}</div>{body}{high}</div>')
+    head = (f'<div style="font-weight:700;font-size:14px;margin:0 0 8px">South Park pump station: next 7 days'
+            f'<span style="color:#6e6e73;font-weight:400"> &nbsp;·&nbsp; from {now:%a %b %d}, {hm(now)} {pd.Timestamp(now).tz_localize(tz):%Z}</span></div>')
+    return f'<div class="card">{head}<div style="display:flex;gap:8px;flex-wrap:wrap">{"".join(out)}</div></div>'
+
+
 def local(t, tz):
     return pd.Timestamp(t).tz_localize("UTC").tz_convert(tz).strftime("%a %b %d, %H:%M %Z")
 
@@ -924,6 +966,13 @@ if "Forecast" in views:
                 st.caption(f"Archived cycle{' · ' + src if src else ''}. Run details, reports and gauge tables are kept for the newest cycles only.")
         if not ser.get("forecast") and not ser.get("catchup"):
             st.info("No model output yet for this cycle.")
+        else:
+            # the 7-day flood cards of the alert email: from now for the newest cycle, from the issue (collect) time of an older one
+            is_latest = bool(recs) and sel == recs[0]["t0"] and sel_set == "live"
+            iss = None if is_latest else pd.Timestamp(((r.get("row") or {}).get("collected") or pd.Timestamp(sel) + pd.Timedelta(hours=6)), tz="UTC")
+            fc_html = flood_cards(ser, cfg, sel, iss)
+            if fc_html:
+                st.markdown(fc_html, unsafe_allow_html=True)
         st.caption("Stations from the ocean upstream: Elliott Bay, the pump station, the South Park gauge, Tukwila, Kent. The map beside each chart shows where it sits. "
                    "Observations are fetched live from NOAA and USGS every 5 minutes, so the observed line keeps extending past the forecast start.")
         g_all, dom = fetch_csv("gauges.csv"), fetch_json("domain.json")
