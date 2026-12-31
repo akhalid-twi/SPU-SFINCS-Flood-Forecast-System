@@ -602,6 +602,50 @@ def stepper(rec):
     return f'<div class="steps">{"".join(cells)}</div>'
 
 
+def run_line(rec: dict, recs: list, tz: str) -> str:
+    """One line on the run of a cycle: when its forecast was ready, how long each stage took, and the time to the
+    next forecast (next cycle + the usual delay), instead of the tall stage boxes. Stages still running are named."""
+    row = rec.get("row") or {}
+    parts = []
+    for key, label in STAGES:
+        sg = rec["stages"].get(key, {})
+        st_ = sg.get("state")
+        if st_ == "COMPLETED" and sg.get("elapsed"):
+            parts.append(f"{label.lower()} {sg['elapsed'].lstrip('0:') or '0'}")
+        elif st_ == "RUNNING":
+            parts.append(f"<b>{label.lower()} running</b>" + (f" {sg['pct']:.0f}%" if sg.get("pct") is not None else ""))
+        elif st_ in ("FAILED", "TIMEOUT", "CANCELLED", "OUT_OF_MEMORY"):
+            parts.append(f'<b style="color:{C["red"]}">{label.lower()} {st_.lower().replace("_", " ")}</b>')
+        elif st_ == "PENDING":
+            parts.append(f"{label.lower()} waiting")
+    tot = ""
+    try:
+        secs = sum(int(a) * 60 + int(b) for a, b in (x.split(":")[-2:] for x in (rec["stages"][k].get("elapsed") for k, _ in STAGES) if x))
+        tot = f" · {secs // 60} min in all" if secs else ""
+    except Exception:
+        pass
+    ready = f"ready {local(row['collected'], tz)}" if row.get("collected") else "not finished yet"
+    nxt = ""
+    done = []
+    for r in recs:
+        c = (r.get("row") or {}).get("collected") or ""
+        try:
+            done.append((pd.Timestamp(r["t0"]), pd.Timestamp(c)))
+        except Exception:
+            continue
+    if done:
+        done.sort()
+        lag = pd.Series([b - a for a, b in done[-10:]]).median()
+        due = done[-1][0] + pd.Timedelta(hours=6) + lag
+        now = pd.Timestamp.now("UTC").tz_localize(None)
+        m = int((due - now).total_seconds() // 60)
+        d_ = due.tz_localize("UTC").tz_convert(tz)
+        at = f"{d_.hour % 12 or 12}:{d_.minute:02d} {'am' if d_.hour < 12 else 'pm'} {d_:%Z}"
+        nxt = (f" · <b>next forecast in {m // 60} h {m % 60:02d} min</b> (about {at})" if m > 0 else f" · <b>next forecast due now</b> (expected {at})")
+    return (f'<div class="card" style="padding:8px 14px;font-size:13px;color:#3c4043">Cycle {pd.Timestamp(rec["t0"]):%H}z, {ready}'
+            f'<span style="color:#6e6e73"> · {" · ".join(parts)}{tot}</span>{nxt}</div>')
+
+
 def card(html):
     st.markdown(f'<div class="card">{html}</div>', unsafe_allow_html=True)
 
@@ -892,12 +936,14 @@ with c_ctl:
         st.button("Refresh now", on_click=lambda: st.session_state.update(nonce=st.session_state.get("nonce", 0) + 1))
 st.caption(f"Cycles at {', '.join(f'{h:02d}z' for h in cfg['hours'])} UTC · thresholds at USGS 12113415: minor {cfg['minor_m'] * F(unit):.2f} {unit}, "
            f"major {cfg['major_m'] * F(unit):.2f} {unit} NAVD88 · snapshot {local(status['updated'], tz)}")
+st.caption("A cycle is named by the start time of the NOAA forecasts it is built on (e.g. 18z). Our forecast is prepared about 6 hours later, "
+           "once NOAA's ocean forecast is released; the alert emails carry that later issue time in their title.")
 MAIN = {"Forecast": None, "Flood map": None, "Performance": ["Our forecast skill", "Compared with other forecasts"],
         "System": ["Runs & logs", "Stations", "About"]}
 main = st.segmented_control("View", list(MAIN), key="main", label_visibility="collapsed") or "Forecast"
 sub = (st.segmented_control("Section", MAIN[main], key=f"sub_{main}", label_visibility="collapsed") or MAIN[main][0]) if MAIN[main] else None
 # which page sections to draw for the chosen tab
-views = {"Forecast": {"OverviewTiles", "Forecast"}, "Flood map": {"Report"}}.get(main) or {
+views = {"Forecast": {"Forecast"}, "Flood map": {"Report"}}.get(main) or {
     "Our forecast skill": {"Analysis"}, "Compared with other forecasts": {"Compare"},
     "Runs & logs": {"OverviewRuns", "Jobs & logs"}, "Stations": {"Stations"}, "About": {"About"}}[sub]
 
@@ -954,7 +1000,6 @@ if "Forecast" in views:
             st.caption("Baseline rerun on the GPU (NOAA tide + STOFS surge), prepared with the data available 5.5 h after the cycle time; "
                        "past river forecasts are not archived, so rivers use observed flow held constant.")
         if r is not None:
-            card(stepper(r))
             ser = fetch_json(f"cycles/{key}/series.json") or {}
         else:   # older cycle: the compact archive copy (forecast, nowcast, forcing); observations come live
             arc = archive_cycle(sel_set, key) or {}
@@ -973,6 +1018,8 @@ if "Forecast" in views:
             fc_html = flood_cards(ser, cfg, sel, iss)
             if fc_html:
                 st.markdown(fc_html, unsafe_allow_html=True)
+        if r is not None and sel_set == "live" and r.get("stages"):
+            st.markdown(run_line(r, recs, tz), unsafe_allow_html=True)
         st.caption("Stations from the ocean upstream: Elliott Bay, the pump station, the South Park gauge, Tukwila, Kent. The map beside each chart shows where it sits. "
                    "Observations are fetched live from NOAA and USGS every 5 minutes, so the observed line keeps extending past the forecast start.")
         g_all, dom = fetch_csv("gauges.csv"), fetch_json("domain.json")
